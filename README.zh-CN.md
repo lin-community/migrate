@@ -45,16 +45,16 @@ pub fun RunMigrations[E](var exec: E) -> migrate.MigrateReport ! migrate.Migrate
 }
 ```
 
-## 基准测试（`lin bench --samples 5 --compare p3_base .`）
+## 基准测试
 
-测试环境：`aarch64-macos`，`lin 0.22.0-dev`（`--opt speed`）：
+测试环境：`aarch64-macos`，`Lin 0.22.0-rc.1`（`--opt speed --samples 5 --time 200ms`）：
 
-| 基准项 | 优化前（`p3_base`） | 优化后 | 耗时变化 | 吞吐量 | 内存 / 分配次数 |
+| 基准项 | `0.1.1` 基线 | `0.1.2` 优化后 | 加速比 | 吞吐量 | 内存 / 分配次数 |
 |---|---|---|---|---|---|
-| `BenchLoadEmbedFsMigrations` | `13.8 us`（`7.5 KB / 56`） | **`11.0 us`** | **`-20.1%`** | **`56.3 MB/s`** | `6.3 KB / 28 allocs` |
-| `BenchSplitSqlStatements` | `3.3 us`（`708 B / 7`） | **`2.6 us`** | **`-22.1%`** | **`160.4 MB/s`** | `641 B / 6 allocs` |
-| `BenchCheckRollingSafety` | `11.9 us`（`5.0 KB / 82`） | **`3.9 us`** | **`-67.2%`** | **`73.4 MB/s`** | `3.4 KB / 5 allocs` |
-| `BenchMigrateUpMock` | `26.9 us`（`11.5 KB / 131`） | **`23.5 us`** | **`-12.6%`** | **`26.3 MB/s`** | `9.5 KB / 113 allocs` |
+| `BenchSplitSqlStatements` | `3.2 us`（`637 B / 6`） | **`1.5 us`** | **2.13x** | **`269.3 MB/s`** | `177 B / 2 allocs` |
+| `BenchMigrateUpMock` | `24.5 us`（`9.5 KB / 112`） | **`12.1 us`** | **2.02x** | **`51.3 MB/s`** | `3.6 KB / 26 allocs` |
+| `BenchCheckRollingSafety` | `3.8 us`（`3.4 KB / 5`） | **`2.6 us`** | **1.46x** | **`110.4 MB/s`** | `369 B / 2 allocs` |
+| `BenchLoadEmbedFsMigrations` | `9.7 us`（`6.3 KB / 28`） | **`7.9 us`** | **1.23x** | **`78.3 MB/s`** | `2.0 KB / 15 allocs` |
 
 ## 跨平台一致性
 

@@ -11,16 +11,21 @@ struct SqlTokSpan {
 	isQuotedIdent: Bool
 }
 
+@Inline
+@NoGC
 fun IsIdentStartByte(c: U8) -> Bool {
 	(c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_'
 }
 
+@Inline
+@NoGC
 fun IsIdentContByte(c: U8) -> Bool {
 	IsIdentStartByte(c) || (c >= b'0' && c <= b'9')
 }
 
 /// Zero-allocation case-insensitive ASCII keyword match against an uppercase literal `kw`.
 @Inline
+@NoGC
 fun TokEqUpper(b: Slice[U8], tok: SqlTokSpan, kw: String) -> Bool {
 	if tok.isSemi || tok.isQuotedIdent {
 		return false
@@ -44,6 +49,7 @@ fun TokEqUpper(b: Slice[U8], tok: SqlTokSpan, kw: String) -> Bool {
 	true
 }
 
+@NoGC
 fun FindBytesSubstr(b: Slice[U8], start: I64, end: I64, pat: String) -> I64 {
 	let pb = pat.Bytes()
 	let pl = pb.Len()
@@ -72,185 +78,26 @@ fun FindBytesSubstr(b: Slice[U8], start: I64, end: I64, pat: String) -> I64 {
 	-1
 }
 
-/// Zero-allocation check for a valid audited waiver comment:
-/// `-- migrate:allow-unsafe-rolling reason=<at least 3 non-space bytes>`.
-fun HasValidRollingWaiver(b: Slice[U8]) -> Bool {
-	let n = b.Len()
-	var i: I64 = 0
-	for i < n {
-		if b[i] == b'-' && HasBytes(n, i + 1, 1) && b[i + 1] == b'-' {
-			var end = i + 2
-			for end < n && b[end] != b'\n' {
-				end += 1
-			}
-			let pos = FindBytesSubstr(b, i + 2, end, "migrate:allow-unsafe-rolling")
-			if pos >= 0 {
-				let rPos = FindBytesSubstr(b, pos + 28, end, "reason=")
-				if rPos >= 0 {
-					var rs = rPos + 7
-					for rs < end && (b[rs] == b' ' || b[rs] == b'\t') {
-						rs += 1
-					}
-					var re = end
-					for re > rs && (b[re - 1] == b' ' || b[re - 1] == b'\t' || b[re - 1] == b'\r') {
-						re -= 1
-					}
-					if re - rs >= 3 {
-						return true
-					}
-				}
-			}
-			i = end
-			continue
-		}
-		i += 1
+@Inline
+@NoGC
+fun LineHasValidRollingWaiver(b: Slice[U8], start: I64, end: I64) -> Bool {
+	let pos = FindBytesSubstr(b, start, end, "migrate:allow-unsafe-rolling")
+	if pos < 0 {
+		return false
 	}
-	false
-}
-
-/// Tokenizes SQL into zero-allocation byte-span tokens + `;` separators with accurate 1-based
-/// line numbers, ignoring comments, quoted strings, and PostgreSQL dollar-quoted bodies.
-fun TokenizeForRollingLint(b: Slice[U8]) -> List[SqlTokSpan] {
-	let n = b.Len()
-	let toks = List[SqlTokSpan].WithCapacity(32)
-	var line: I64 = 1
-	var i: I64 = 0
-	for i < n {
-		let c = b[i]
-		if c == b'\n' {
-			line += 1
-			i += 1
-			continue
-		}
-		if c == b' ' || c == b'\t' || c == b'\r' {
-			i += 1
-			continue
-		}
-		if c == b'-' && HasBytes(n, i + 1, 1) && b[i + 1] == b'-' {
-			i += 2
-			for i < n && b[i] != b'\n' {
-				i += 1
-			}
-			continue
-		}
-		if c == b'/' && HasBytes(n, i + 1, 1) && b[i + 1] == b'*' {
-			i += 2
-			var depth: I64 = 1
-			for i < n && depth > 0 {
-				if b[i] == b'\n' {
-					line += 1
-					i += 1
-				} else if b[i] == b'/' && HasBytes(n, i + 1, 1) && b[i + 1] == b'*' {
-					depth += 1
-					i += 2
-				} else if b[i] == b'*' && HasBytes(n, i + 1, 1) && b[i + 1] == b'/' {
-					depth -= 1
-					i += 2
-				} else {
-					i += 1
-				}
-			}
-			continue
-		}
-		if c == b'\'' {
-			i += 1
-			for i < n {
-				if b[i] == b'\n' {
-					line += 1
-				}
-				if b[i] == b'\\' && HasBytes(n, i + 1, 1) {
-					i += 2
-				} else if b[i] == b'\'' {
-					if HasBytes(n, i + 1, 1) && b[i + 1] == b'\'' {
-						i += 2
-					} else {
-						i += 1
-						break
-					}
-				} else {
-					i += 1
-				}
-			}
-			continue
-		}
-		if c == b'$' {
-			let tagEnd = ParseDollarTagEnd(b, n, i)
-			if tagEnd > i {
-				let tagStart = i
-				let tagLen = tagEnd - tagStart
-				i = tagEnd
-				for i < n {
-					if b[i] == b'\n' {
-						line += 1
-					}
-					if b[i] == b'$' && MatchesSliceAt(b, n, i, tagStart, tagLen) {
-						i += tagLen
-						break
-					}
-					i += 1
-				}
-				continue
-			}
-		}
-		if c == b'"' || c == b'`' {
-			let q = c
-			let tokLine = line
-			let start = i
-			i += 1
-			for i < n {
-				if b[i] == b'\n' {
-					line += 1
-				}
-				if b[i] == q {
-					if HasBytes(n, i + 1, 1) && b[i + 1] == q {
-						i += 2
-					} else {
-						i += 1
-						break
-					}
-				} else {
-					i += 1
-				}
-			}
-			toks.Push(SqlTokSpan{
-				start: start
-				end: i
-				line: tokLine
-				isSemi: false
-				isQuotedIdent: true
-			})
-			continue
-		}
-		if c == b';' {
-			toks.Push(SqlTokSpan{
-				start: i
-				end: i + 1
-				line: line
-				isSemi: true
-				isQuotedIdent: false
-			})
-			i += 1
-			continue
-		}
-		if IsIdentStartByte(c) {
-			let start = i
-			let tokLine = line
-			i += 1
-			for i < n && IsIdentContByte(b[i]) {
-				i += 1
-			}
-			toks.Push(SqlTokSpan{
-				start: start
-				end: i
-				line: tokLine
-				isSemi: false
-				isQuotedIdent: false
-			})
-			continue
-		}
-		i += 1
+	let rPos = FindBytesSubstr(b, pos + 28, end, "reason=")
+	if rPos < 0 {
+		return false
 	}
-	toks
+	var rs = rPos + 7
+	for rs < end && (b[rs] == b' ' || b[rs] == b'\t') {
+		rs += 1
+	}
+	var re = end
+	for re > rs && (b[re - 1] == b' ' || b[re - 1] == b'\t' || b[re - 1] == b'\r') {
+		re -= 1
+	}
+	re - rs >= 3
 }
 
 fun LintStatementTokens(
@@ -403,27 +250,274 @@ fun LintStatementTokens(
 	}
 }
 
-/// Checks a single migration's `.up.sql` for zero-downtime rolling-deployment hazards.
+/// Fast `@NoGC` scan skipping non-special bytes inside a statement already known to be rolling-safe.
+@Inline
+@NoGC
+fun SkipSafeStmtPlain(b: Slice[U8], n: I64, start: I64) -> I64 {
+	var i = start
+	for i < n {
+		let ch = b[i]
+		if (ch > b';' && ch != b'`') || ch == b' ' || (ch >= b'0' && ch <= b'9') {
+			i += 1
+			continue
+		}
+		if ch == b'\n' || ch == b';' || ch == b'-' || ch == b'/' || ch == b'\'' ||
+				ch == b'"' || ch == b'`' || ch == b'$' {
+			break
+		}
+		i += 1
+	}
+	i
+}
+
+/// Checks a single migration's `.up.sql` for zero-downtime rolling-deployment hazards in a single pass
+/// using a stack-allocated per-statement token buffer (zero token-list heap allocation for <= 16 tokens).
 /// Honors audited waivers `-- migrate:allow-unsafe-rolling reason=<non-empty>`.
 pub fun CheckRollingSafety(m: Migration, dialect: SqlDialect) -> List[RollingWarning] {
 	let out = List[RollingWarning].New()
 	let b = m.upSql.Bytes()
-	if HasValidRollingWaiver(b) {
-		return out
+	let n = b.Len()
+	let emptyTok = SqlTokSpan{
+		start: 0
+		end: 0
+		line: 0
+		isSemi: false
+		isQuotedIdent: false
 	}
-	let toks = TokenizeForRollingLint(b)
-	let sl = toks.AsSlice()
-	var stmtStart: I64 = 0
+	var stmtBuf: Array[SqlTokSpan, 16] = [
+		emptyTok, emptyTok, emptyTok, emptyTok, emptyTok, emptyTok, emptyTok, emptyTok, emptyTok,
+		emptyTok, emptyTok, emptyTok, emptyTok, emptyTok, emptyTok, emptyTok,
+	]
+	var stmtLen: I64 = 0
+	var stmtOverflow: ?List[SqlTokSpan] = .None
+	var skipStmt = false
+	var firstIsCreate = false
+	var line: I64 = 1
 	var i: I64 = 0
-	for i < sl.Len() {
-		if sl[i].isSemi {
-			LintStatementTokens(b, m.version, dialect, sl, stmtStart, i, out)
-			stmtStart = i + 1
+
+	for i < n {
+		if skipStmt {
+			i = SkipSafeStmtPlain(b, n, i)
+			if i >= n {
+				break
+			}
+		}
+		let c = b[i]
+		if c == b'\n' {
+			line += 1
+			i += 1
+			continue
+		}
+		if c == b' ' || c == b'\t' || c == b'\r' {
+			i += 1
+			continue
+		}
+		if c == b'-' && i + 1 < n && b[i + 1] == b'-' {
+			let cStart = i + 2
+			i = cStart
+			for i < n && b[i] != b'\n' {
+				i += 1
+			}
+			if LineHasValidRollingWaiver(b, cStart, i) {
+				out.Clear()
+				return out
+			}
+			continue
+		}
+		if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
+			i += 2
+			var depth: I64 = 1
+			for i < n && depth > 0 {
+				if b[i] == b'\n' {
+					line += 1
+					i += 1
+				} else if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+					depth += 1
+					i += 2
+				} else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+					depth -= 1
+					i += 2
+				} else {
+					i += 1
+				}
+			}
+			continue
+		}
+		if c == b'\'' {
+			i += 1
+			for i < n {
+				let ch = b[i]
+				if ch == b'\n' {
+					line += 1
+				}
+				if ch == b'\\' && i + 1 < n {
+					i += 2
+				} else if ch == b'\'' {
+					if i + 1 < n && b[i + 1] == b'\'' {
+						i += 2
+					} else {
+						i += 1
+						break
+					}
+				} else {
+					i += 1
+				}
+			}
+			continue
+		}
+		if c == b'$' {
+			let tagEnd = ParseDollarTagEnd(b, n, i)
+			if tagEnd > i {
+				let tagStart = i
+				let tagLen = tagEnd - tagStart
+				i = tagEnd
+				for i < n {
+					if b[i] == b'\n' {
+						line += 1
+					}
+					if b[i] == b'$' && MatchesSliceAt(b, n, i, tagStart, tagLen) {
+						i += tagLen
+						break
+					}
+					i += 1
+				}
+				continue
+			}
+		}
+		if c == b'"' || c == b'`' {
+			let q = c
+			let tokLine = line
+			let start = i
+			i += 1
+			for i < n {
+				if b[i] == b'\n' {
+					line += 1
+				}
+				if b[i] == q {
+					if i + 1 < n && b[i + 1] == q {
+						i += 2
+					} else {
+						i += 1
+						break
+					}
+				} else {
+					i += 1
+				}
+			}
+			if !skipStmt {
+				let tok = SqlTokSpan{
+					start: start
+					end: i
+					line: tokLine
+					isSemi: false
+					isQuotedIdent: true
+				}
+				if stmtLen == 0 {
+					// A quoted identifier cannot be DROP/RENAME/CREATE/ALTER keyword.
+					skipStmt = true
+				} else if stmtLen == 1 && firstIsCreate {
+					skipStmt = true
+				} else if let .Some(ov) = stmtOverflow {
+					ov.Push(tok)
+					stmtLen += 1
+				} else if stmtLen < 16 {
+					stmtBuf[stmtLen] = tok
+					stmtLen += 1
+				} else {
+					let ov = List[SqlTokSpan].WithCapacity(64)
+					var k: I64 = 0
+					for k < 16 {
+						ov.Push(stmtBuf[k])
+						k += 1
+					}
+					ov.Push(tok)
+					stmtOverflow = .Some(ov)
+					stmtLen += 1
+				}
+			}
+			continue
+		}
+		if c == b';' {
+			if !skipStmt && stmtLen > 0 {
+				match stmtOverflow {
+					.Some(ov) => {
+						LintStatementTokens(b, m.version, dialect, ov.AsSlice(), 0, ov.Len(), out)
+						ov.Clear()
+					}
+					.None => {
+						LintStatementTokens(b, m.version, dialect, stmtBuf.AsSlice(), 0, stmtLen, out)
+					}
+				}
+			} else if let .Some(ov) = stmtOverflow {
+				ov.Clear()
+			}
+			stmtLen = 0
+			skipStmt = false
+			firstIsCreate = false
+			i += 1
+			continue
+		}
+		if IsIdentStartByte(c) {
+			let start = i
+			let tokLine = line
+			i += 1
+			for i < n && IsIdentContByte(b[i]) {
+				i += 1
+			}
+			if !skipStmt {
+				let tok = SqlTokSpan{
+					start: start
+					end: i
+					line: tokLine
+					isSemi: false
+					isQuotedIdent: false
+				}
+				if stmtLen == 0 {
+					if TokEqUpper(b, tok, "CREATE") {
+						firstIsCreate = true
+						stmtBuf[0] = tok
+						stmtLen = 1
+					} else if TokEqUpper(b, tok, "ALTER") || TokEqUpper(b, tok, "DROP") || TokEqUpper(b, tok, "RENAME") {
+						stmtBuf[0] = tok
+						stmtLen = 1
+					} else {
+						skipStmt = true
+					}
+				} else if stmtLen == 1 && firstIsCreate {
+					if TokEqUpper(b, tok, "UNIQUE") || TokEqUpper(b, tok, "INDEX") {
+						stmtBuf[1] = tok
+						stmtLen = 2
+					} else {
+						skipStmt = true
+					}
+				} else if let .Some(ov) = stmtOverflow {
+					ov.Push(tok)
+					stmtLen += 1
+				} else if stmtLen < 16 {
+					stmtBuf[stmtLen] = tok
+					stmtLen += 1
+				} else {
+					let ov = List[SqlTokSpan].WithCapacity(64)
+					var k: I64 = 0
+					for k < 16 {
+						ov.Push(stmtBuf[k])
+						k += 1
+					}
+					ov.Push(tok)
+					stmtOverflow = .Some(ov)
+					stmtLen += 1
+				}
+			}
+			continue
 		}
 		i += 1
 	}
-	if stmtStart < sl.Len() {
-		LintStatementTokens(b, m.version, dialect, sl, stmtStart, sl.Len(), out)
+
+	if !skipStmt && stmtLen > 0 {
+		match stmtOverflow {
+			.Some(ov) => LintStatementTokens(b, m.version, dialect, ov.AsSlice(), 0, ov.Len(), out)
+			.None => LintStatementTokens(b, m.version, dialect, stmtBuf.AsSlice(), 0, stmtLen, out)
+		}
 	}
 	out
 }

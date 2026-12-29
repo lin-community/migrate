@@ -398,6 +398,7 @@ pub struct DryRunStep {
 
 /// Overflow-safe subtraction bounds check (`totalLen - off >= need`).
 @Inline
+@NoGC
 pub fun HasBytes(totalLen: I64, off: I64, need: I64) -> Bool {
 	if off < 0 || need < 0 || totalLen < off {
 		return false
@@ -406,6 +407,7 @@ pub fun HasBytes(totalLen: I64, off: I64, need: I64) -> Bool {
 }
 
 /// Constant-time ASCII string equality check (no early-exit timing oracle on checksums).
+@NoGC
 pub fun ConstantTimeStrEq(a: String, b: String) -> Bool {
 	let ab = a.Bytes()
 	let bb = b.Bytes()
@@ -454,7 +456,7 @@ pub fun NormalizeSqlForChecksum(sql: String) -> String {
 		if start == 0 && end == n {
 			return sql
 		}
-		return String.FromBytes(b[start..end])
+		return sql.Slice(start, end)
 	}
 	let sb = StringBuilder.WithCapacity(end - start)
 	var i = start

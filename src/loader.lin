@@ -189,7 +189,7 @@ pub fun ParseMigrationEntryPath(rawPath: String, maxPathBytes: I64) -> ?ParsedMi
 		}
 		si += 1
 	}
-	let slug = String.FromBytes(b[underIdx + 1..stemEnd])
+	let slug = rawPath.Slice(underIdx + 1, stemEnd)
 
 	.Ok(.Some(ParsedMigrationPath{
 		version: ver
@@ -283,7 +283,8 @@ fun SliceHasExecutableSql(b: Slice[U8], start: I64, end: I64) -> Bool {
 	false
 }
 
-fun TrimAsciiSlice(b: Slice[U8], start: I64, end: I64) -> String {
+@Inline
+fun TrimAsciiString(sql: String, b: Slice[U8], start: I64, end: I64) -> String {
 	var s = start
 	var e = end
 	for s < e && (b[s] == b' ' || b[s] == b'\t' || b[s] == b'\r' || b[s] == b'\n') {
@@ -292,7 +293,27 @@ fun TrimAsciiSlice(b: Slice[U8], start: I64, end: I64) -> String {
 	for e > s && (b[e - 1] == b' ' || b[e - 1] == b'\t' || b[e - 1] == b'\r' || b[e - 1] == b'\n') {
 		e -= 1
 	}
-	String.FromBytes(b[s..e])
+	sql.Slice(s, e)
+}
+
+/// Fast `@NoGC` scan advancing past ordinary non-delimiter SQL bytes once `hasExec` is already true.
+@Inline
+@NoGC
+fun ScanSqlPlainExec(b: Slice[U8], n: I64, start: I64) -> I64 {
+	var i = start
+	for i < n {
+		let ch = b[i]
+		if (ch > b';' && ch != b'`') || ch == b' ' || (ch >= b'0' && ch <= b'9') {
+			i += 1
+			continue
+		}
+		if ch == b'\n' || ch == b';' || ch == b'-' || ch == b'/' || ch == b'\'' ||
+				ch == b'"' || ch == b'`' || ch == b'$' {
+			break
+		}
+		i += 1
+	}
+	i
 }
 
 /// Detects a PostgreSQL dollar-quote delimiter (`$$` or `$tag$`) starting at `b[pos]`.
@@ -355,18 +376,19 @@ pub fun SplitSqlStatements(sql: String, limits: MigrateLimits) -> List[String] !
 	var i: I64 = 0
 	var inBlockMode = false
 	var blockBodyStart: I64 = 0
+	var hasExec = false
+	var atLineStart = true
 
 	for i < n {
-		// Fast check for `-- +migrate StatementBegin/End` only at start of line when inBlockMode
-		// or when first non-whitespace byte is '-' (avoids rescanning normal SQL lines).
-		if inBlockMode || i == 0 || b[i - 1] == b'\n' {
+		if inBlockMode || atLineStart {
+			atLineStart = false
 			var probe = i
 			if !inBlockMode {
 				for probe < n && (b[probe] == b' ' || b[probe] == b'\t') {
 					probe += 1
 				}
 			}
-			if inBlockMode || (HasBytes(n, probe, 2) && b[probe] == b'-' && b[probe + 1] == b'-') {
+			if inBlockMode || (probe + 1 < n && b[probe] == b'-' && b[probe + 1] == b'-') {
 				var lineEnd = probe
 				for lineEnd < n && b[lineEnd] != b'\n' {
 					lineEnd += 1
@@ -376,16 +398,18 @@ pub fun SplitSqlStatements(sql: String, limits: MigrateLimits) -> List[String] !
 					if inBlockMode {
 						return .Err(NewError(.SqlSyntax, "migrate: nested StatementBegin directive"))
 					}
-					if SliceHasExecutableSql(b, stmtStart, i) {
+					if hasExec {
 						if out.Len() >= limits.maxStatementsPerFile {
 							return .Err(NewError(.LimitExceeded, "migrate: statement count exceeds maxStatementsPerFile"))
 						}
-						out.Push(TrimAsciiSlice(b, stmtStart, i))
+						out.Push(TrimAsciiString(sql, b, stmtStart, i))
+						hasExec = false
 					}
 					inBlockMode = true
 					i = if lineEnd < n { lineEnd + 1 } else { lineEnd }
 					blockBodyStart = i
 					stmtStart = i
+					atLineStart = true
 					continue
 				} else if dirCode == 2 {
 					if !inBlockMode {
@@ -395,61 +419,108 @@ pub fun SplitSqlStatements(sql: String, limits: MigrateLimits) -> List[String] !
 						if out.Len() >= limits.maxStatementsPerFile {
 							return .Err(NewError(.LimitExceeded, "migrate: statement count exceeds maxStatementsPerFile"))
 						}
-						out.Push(TrimAsciiSlice(b, blockBodyStart, i))
+						out.Push(TrimAsciiString(sql, b, blockBodyStart, i))
 					}
 					inBlockMode = false
+					hasExec = false
 					i = if lineEnd < n { lineEnd + 1 } else { lineEnd }
 					stmtStart = i
+					atLineStart = true
 					continue
 				}
 				if inBlockMode {
 					i = if lineEnd < n { lineEnd + 1 } else { lineEnd }
+					atLineStart = true
 					continue
 				}
-				// Plain line comment at start of line: skip straight to lineEnd without scanning again!
-				i = lineEnd
+				// Plain line comment at start of line: skip straight past newline.
+				i = if lineEnd < n { lineEnd + 1 } else { lineEnd }
+				atLineStart = true
 				continue
+			}
+			i = probe
+			if i >= n {
+				break
 			}
 		}
 
 		let c = b[i]
-		// 1) Line comment `-- ...`
-		if c == b'-' && HasBytes(n, i + 1, 1) && b[i + 1] == b'-' {
-			i += 2
-			for i < n && b[i] != b'\n' {
-				i += 1
+		// Fast inner scan over ordinary non-delimiter SQL bytes.
+		if c != b'\n' && c != b';' && c != b'-' && c != b'/' && c != b'\'' && c != b'"' && c != b'`' && c != b'$' {
+			if !hasExec {
+				for i < n {
+					let ch = b[i]
+					if ch == b' ' || ch == b'\t' || ch == b'\r' {
+						i += 1
+						continue
+					}
+					if ch == b'\n' || ch == b';' || ch == b'-' || ch == b'/' || ch == b'\'' ||
+							ch == b'"' || ch == b'`' || ch == b'$' {
+						break
+					}
+					hasExec = true
+					i = ScanSqlPlainExec(b, n, i + 1)
+					break
+				}
+			} else {
+				i = ScanSqlPlainExec(b, n, i + 1)
 			}
 			continue
 		}
-		// 2) Block comment `/* ... */` (nested-aware)
-		if c == b'/' && HasBytes(n, i + 1, 1) && b[i + 1] == b'*' {
-			i += 2
-			var depth: I64 = 1
-			for i < n && depth > 0 {
-				if b[i] == b'/' && HasBytes(n, i + 1, 1) && b[i + 1] == b'*' {
-					depth += 1
-					i += 2
-				} else if b[i] == b'*' && HasBytes(n, i + 1, 1) && b[i + 1] == b'/' {
-					depth -= 1
-					i += 2
-				} else {
+		if c == b'\n' {
+			i += 1
+			atLineStart = true
+			continue
+		}
+		// 1) Line comment `-- ...`
+		if c == b'-' {
+			if i + 1 < n && b[i + 1] == b'-' {
+				i += 2
+				for i < n && b[i] != b'\n' {
 					i += 1
 				}
+				continue
 			}
-			if depth != 0 {
-				return .Err(NewError(.SqlSyntax, "migrate: unterminated block comment"))
+			hasExec = true
+			i += 1
+			continue
+		}
+		// 2) Block comment `/* ... */` (nested-aware)
+		if c == b'/' {
+			if i + 1 < n && b[i + 1] == b'*' {
+				i += 2
+				var depth: I64 = 1
+				for i < n && depth > 0 {
+					if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+						depth += 1
+						i += 2
+					} else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+						depth -= 1
+						i += 2
+					} else {
+						i += 1
+					}
+				}
+				if depth != 0 {
+					return .Err(NewError(.SqlSyntax, "migrate: unterminated block comment"))
+				}
+				continue
 			}
+			hasExec = true
+			i += 1
 			continue
 		}
 		// 3) Single-quoted string literal
 		if c == b'\'' {
+			hasExec = true
 			i += 1
 			var closed = false
 			for i < n {
-				if b[i] == b'\\' && HasBytes(n, i + 1, 1) {
+				let ch = b[i]
+				if ch == b'\\' && i + 1 < n {
 					i += 2
-				} else if b[i] == b'\'' {
-					if HasBytes(n, i + 1, 1) && b[i + 1] == b'\'' {
+				} else if ch == b'\'' {
+					if i + 1 < n && b[i + 1] == b'\'' {
 						i += 2
 					} else {
 						i += 1
@@ -467,11 +538,12 @@ pub fun SplitSqlStatements(sql: String, limits: MigrateLimits) -> List[String] !
 		}
 		// 4) Double-quoted identifier
 		if c == b'"' {
+			hasExec = true
 			i += 1
 			var closed = false
 			for i < n {
 				if b[i] == b'"' {
-					if HasBytes(n, i + 1, 1) && b[i + 1] == b'"' {
+					if i + 1 < n && b[i + 1] == b'"' {
 						i += 2
 					} else {
 						i += 1
@@ -489,11 +561,12 @@ pub fun SplitSqlStatements(sql: String, limits: MigrateLimits) -> List[String] !
 		}
 		// 5) MySQL backtick identifier
 		if c == b'`' {
+			hasExec = true
 			i += 1
 			var closed = false
 			for i < n {
 				if b[i] == b'`' {
-					if HasBytes(n, i + 1, 1) && b[i + 1] == b'`' {
+					if i + 1 < n && b[i + 1] == b'`' {
 						i += 2
 					} else {
 						i += 1
@@ -511,6 +584,7 @@ pub fun SplitSqlStatements(sql: String, limits: MigrateLimits) -> List[String] !
 		}
 		// 6) PostgreSQL dollar-quoted string (`$$...$$` or `$tag$...$tag$`)
 		if c == b'$' {
+			hasExec = true
 			let tagEnd = ParseDollarTagEnd(b, n, i)
 			if tagEnd > i {
 				let tagStart = i
@@ -530,14 +604,17 @@ pub fun SplitSqlStatements(sql: String, limits: MigrateLimits) -> List[String] !
 				}
 				continue
 			}
+			i += 1
+			continue
 		}
 		// 7) Top-level statement terminator `;`
 		if c == b';' {
-			if SliceHasExecutableSql(b, stmtStart, i) {
+			if hasExec {
 				if out.Len() >= limits.maxStatementsPerFile {
 					return .Err(NewError(.LimitExceeded, "migrate: statement count exceeds maxStatementsPerFile"))
 				}
-				out.Push(TrimAsciiSlice(b, stmtStart, i))
+				out.Push(TrimAsciiString(sql, b, stmtStart, i))
+				hasExec = false
 			}
 			i += 1
 			stmtStart = i
@@ -549,11 +626,11 @@ pub fun SplitSqlStatements(sql: String, limits: MigrateLimits) -> List[String] !
 	if inBlockMode {
 		return .Err(NewError(.SqlSyntax, "migrate: missing StatementEnd directive"))
 	}
-	if SliceHasExecutableSql(b, stmtStart, n) {
+	if hasExec {
 		if out.Len() >= limits.maxStatementsPerFile {
 			return .Err(NewError(.LimitExceeded, "migrate: statement count exceeds maxStatementsPerFile"))
 		}
-		out.Push(TrimAsciiSlice(b, stmtStart, n))
+		out.Push(TrimAsciiString(sql, b, stmtStart, n))
 	}
 	.Ok(out)
 }
@@ -575,135 +652,97 @@ struct PendingMigSlot {
 	dialectDownSql: String
 }
 
-/// Loads, validates, resolves dialect overrides, computes canonical SHA-256 checksums,
-/// and sorts migrations in ascending version order from an in-memory entry slice.
-pub fun LoadFromEntries(
-	entries: Slice[MigrationFileEntry],
-	dialect: SqlDialect,
+fun InsertParsedMigrationSlot(
+	slots: List[PendingMigSlot],
+	p: ParsedMigrationPath,
+	isOverride: Bool,
+	path: String,
+	content: String,
 	limits: MigrateLimits,
-) -> List[Migration] ! MigrateError {
-	try limits.Validate()
-	let slots = List[PendingMigSlot].WithCapacity(16)
-	var i: I64 = 0
-	for i < entries.Len() {
-		let ent = entries[i]
-		if ent.content.Bytes().Len() > limits.maxFileBytes {
-			return .Err(NewError(.LimitExceeded, "migrate: file exceeds maxFileBytes: ${ent.path}"))
+) -> Unit ! MigrateError {
+	var idx: I64 = -1
+	var k: I64 = 0
+	for k < slots.Len() {
+		if slots[k].version == p.version {
+			idx = k
+			break
 		}
-		let parsedOpt = try ParseMigrationEntryPath(ent.path, limits.maxPathBytes)
-		match parsedOpt {
-			.None => {
-				i += 1
-				continue
-			}
-			.Some(p) => {
-				// Filter out subdirectories belonging to OTHER SQL dialects
-				var isOverride = false
-				match p.dialectDir {
-					.Some(d) => {
-						if d != dialect {
-							i += 1
-							continue
-						}
-						isOverride = true
-					}
-					.None => {}
-				}
-
-				// Find or create slot for p.version
-				var idx: I64 = -1
-				var k: I64 = 0
-				for k < slots.Len() {
-					if slots[k].version == p.version {
-						idx = k
-						break
-					}
-					k += 1
-				}
-				if idx < 0 {
-					if slots.Len() >= limits.maxMigrations {
-						return .Err(NewError(.LimitExceeded, "migrate: migration count exceeds maxMigrations"))
-					}
-					slots.Push(PendingMigSlot{
-						version: p.version
-						name: p.name
-						hasCommonUp: false
-						commonUpPath: ""
-						commonUpSql: ""
-						hasCommonDown: false
-						commonDownPath: ""
-						commonDownSql: ""
-						hasDialectUp: false
-						dialectUpPath: ""
-						dialectUpSql: ""
-						hasDialectDown: false
-						dialectDownPath: ""
-						dialectDownSql: ""
-					})
-					idx = slots.Len() - 1
-				}
-
-				var sl = slots[idx]
-				if isOverride {
-					if p.direction == .Up {
-						if sl.hasDialectUp {
-							return .Err(NewVersionError(
-								.DuplicateVersion,
-								p.version,
-								"migrate: duplicate dialect .up.sql for version ${p.version}",
-							))
-						}
-						sl.hasDialectUp = true
-						sl.dialectUpPath = ent.path
-						sl.dialectUpSql = ent.content
-						sl.name = p.name
-					} else {
-						if sl.hasDialectDown {
-							return .Err(NewVersionError(
-								.DuplicateVersion,
-								p.version,
-								"migrate: duplicate dialect .down.sql for version ${p.version}",
-							))
-						}
-						sl.hasDialectDown = true
-						sl.dialectDownPath = ent.path
-						sl.dialectDownSql = ent.content
-					}
-				} else {
-					if p.direction == .Up {
-						if sl.hasCommonUp {
-							return .Err(NewVersionError(
-								.DuplicateVersion,
-								p.version,
-								"migrate: duplicate .up.sql for version ${p.version}",
-							))
-						}
-						sl.hasCommonUp = true
-						sl.commonUpPath = ent.path
-						sl.commonUpSql = ent.content
-						if !sl.hasDialectUp {
-							sl.name = p.name
-						}
-					} else {
-						if sl.hasCommonDown {
-							return .Err(NewVersionError(
-								.DuplicateVersion,
-								p.version,
-								"migrate: duplicate .down.sql for version ${p.version}",
-							))
-						}
-						sl.hasCommonDown = true
-						sl.commonDownPath = ent.path
-						sl.commonDownSql = ent.content
-					}
-				}
-				slots[idx] = sl
-			}
+		k += 1
+	}
+	if idx < 0 {
+		if slots.Len() >= limits.maxMigrations {
+			return .Err(NewError(.LimitExceeded, "migrate: migration count exceeds maxMigrations"))
 		}
-		i += 1
+		slots.Push(PendingMigSlot{
+			version: p.version
+			name: p.name
+			hasCommonUp: false
+			commonUpPath: ""
+			commonUpSql: ""
+			hasCommonDown: false
+			commonDownPath: ""
+			commonDownSql: ""
+			hasDialectUp: false
+			dialectUpPath: ""
+			dialectUpSql: ""
+			hasDialectDown: false
+			dialectDownPath: ""
+			dialectDownSql: ""
+		})
+		idx = slots.Len() - 1
 	}
 
-	// Materialize final Migration list (strictly requiring .up.sql for every version)
+	var sl = slots[idx]
+	if isOverride {
+		if p.direction == .Up {
+			if sl.hasDialectUp {
+				return .Err(NewVersionError(
+					.DuplicateVersion,
+					p.version,
+					"migrate: duplicate dialect .up.sql for version ${p.version}",
+				))
+			}
+			sl.hasDialectUp = true
+			sl.dialectUpPath = path
+			sl.dialectUpSql = content
+			sl.name = p.name
+		} else {
+			if sl.hasDialectDown {
+				return .Err(NewVersionError(
+					.DuplicateVersion,
+					p.version,
+					"migrate: duplicate dialect .down.sql for version ${p.version}",
+				))
+			}
+			sl.hasDialectDown = true
+			sl.dialectDownPath = path
+			sl.dialectDownSql = content
+		}
+	} else {
+		if p.direction == .Up {
+			if sl.hasCommonUp {
+				return .Err(NewVersionError(.DuplicateVersion, p.version, "migrate: duplicate .up.sql for version ${p.version}"))
+			}
+			sl.hasCommonUp = true
+			sl.commonUpPath = path
+			sl.commonUpSql = content
+			if !sl.hasDialectUp {
+				sl.name = p.name
+			}
+		} else {
+			if sl.hasCommonDown {
+				return .Err(NewVersionError(.DuplicateVersion, p.version, "migrate: duplicate .down.sql for version ${p.version}"))
+			}
+			sl.hasCommonDown = true
+			sl.commonDownPath = path
+			sl.commonDownSql = content
+		}
+	}
+	slots[idx] = sl
+	.Ok(.())
+}
+
+fun FinalizeMigrationSlots(slots: List[PendingMigSlot]) -> List[Migration] ! MigrateError {
 	let out = List[Migration].WithCapacity(slots.Len())
 	var sIdx: I64 = 0
 	for sIdx < slots.Len() {
@@ -769,6 +808,47 @@ pub fun LoadFromEntries(
 	.Ok(out)
 }
 
+/// Loads, validates, resolves dialect overrides, computes canonical SHA-256 checksums,
+/// and sorts migrations in ascending version order from an in-memory entry slice.
+pub fun LoadFromEntries(
+	entries: Slice[MigrationFileEntry],
+	dialect: SqlDialect,
+	limits: MigrateLimits,
+) -> List[Migration] ! MigrateError {
+	try limits.Validate()
+	let slots = List[PendingMigSlot].WithCapacity(16)
+	var i: I64 = 0
+	for i < entries.Len() {
+		let ent = entries[i]
+		if ent.content.Bytes().Len() > limits.maxFileBytes {
+			return .Err(NewError(.LimitExceeded, "migrate: file exceeds maxFileBytes: ${ent.path}"))
+		}
+		let parsedOpt = try ParseMigrationEntryPath(ent.path, limits.maxPathBytes)
+		match parsedOpt {
+			.None => {}
+			.Some(p) => {
+				var isOverride = false
+				var skip = false
+				match p.dialectDir {
+					.Some(d) => {
+						if d != dialect {
+							skip = true
+						} else {
+							isOverride = true
+						}
+					}
+					.None => {}
+				}
+				if !skip {
+					try InsertParsedMigrationSlot(slots, p, isOverride, ent.path, ent.content, limits)
+				}
+			}
+		}
+		i += 1
+	}
+	FinalizeMigrationSlots(slots)
+}
+
 /// Loads all migrations from a compile-time Lin 0.22 `@Embed("migrations/**/*.sql")` `core.embed.Fs`
 /// archive using default security limits. Zero OS/FS syscalls; works on native, WASM, and JS.
 pub fun LoadFromEmbedFs(fs: embed.Fs, dialect: SqlDialect) -> List[Migration] ! MigrateError {
@@ -786,7 +866,13 @@ pub fun LoadFromEmbedFsWithLimits(
 	if cnt > limits.maxMigrations * 4 {
 		return .Err(NewError(.LimitExceeded, "migrate: embed.Fs entry count exceeds budget"))
 	}
-	let entries = List[MigrationFileEntry].WithCapacity(cnt)
+	let initCap = if cnt > 0 {
+		let est = cnt / 2 + 1
+		if est < 16 { est } else { 16 }
+	} else {
+		4
+	}
+	let slots = List[PendingMigSlot].WithCapacity(initCap)
 	var i: I64 = 0
 	for i < cnt {
 		let pathBytes = match fs.PathBytesAt(i) {
@@ -794,12 +880,35 @@ pub fun LoadFromEmbedFsWithLimits(
 			.None => return .Err(NewError(.InvalidPath, "migrate: corrupt embed.Fs entry at index ${i}"))
 		}
 		let relPath = String.FromBytes(pathBytes)
-		let content = match fs.GetString(relPath) {
-			.Some(s) => s
-			.None => return .Err(NewError(.InvalidPath, "migrate: missing embed.Fs payload for ${relPath}"))
+		let parsedOpt = try ParseMigrationEntryPath(relPath, limits.maxPathBytes)
+		match parsedOpt {
+			.None => {
+				i += 1
+				continue
+			}
+			.Some(p) => {
+				var isOverride = false
+				match p.dialectDir {
+					.Some(d) => {
+						if d != dialect {
+							i += 1
+							continue
+						}
+						isOverride = true
+					}
+					.None => {}
+				}
+				let content = match fs.GetString(relPath) {
+					.Some(s) => s
+					.None => return .Err(NewError(.InvalidPath, "migrate: missing embed.Fs payload for ${relPath}"))
+				}
+				if content.Bytes().Len() > limits.maxFileBytes {
+					return .Err(NewError(.LimitExceeded, "migrate: file exceeds maxFileBytes: ${relPath}"))
+				}
+				try InsertParsedMigrationSlot(slots, p, isOverride, relPath, content, limits)
+			}
 		}
-		entries.Push(MigrationFileEntry{ path: relPath; content: content })
 		i += 1
 	}
-	LoadFromEntries(entries.AsSlice(), dialect, limits)
+	FinalizeMigrationSlots(slots)
 }

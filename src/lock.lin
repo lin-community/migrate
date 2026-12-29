@@ -50,16 +50,39 @@ pub fun ValidateSqlIdentifier(ident: String) -> Unit ! MigrateError {
 	.Ok(.())
 }
 
+@NoGC
+fun ScanSqlLiteralStatus(b: Slice[U8]) -> I64 {
+	// 0 = clean (zero-alloc return), 1 = needs quote escaping, -1 = NUL byte error
+	var needsEscape: I64 = 0
+	var i: I64 = 0
+	let n = b.Len()
+	for i < n {
+		let c = b[i]
+		if c == 0u8 {
+			return -1
+		}
+		if c == b'\'' {
+			needsEscape = 1
+		}
+		i += 1
+	}
+	needsEscape
+}
+
 /// Safely escapes single quotes and rejects NUL/control bytes for SQL string literals.
 pub fun EscapeSqlLiteral(s: String) -> String ! MigrateError {
 	let b = s.Bytes()
+	let status = ScanSqlLiteralStatus(b)
+	if status < 0 {
+		return .Err(NewError(.SqlSyntax, "migrate: NUL byte forbidden in SQL string literal"))
+	}
+	if status == 0 {
+		return .Ok(s)
+	}
 	let sb = StringBuilder.WithCapacity(b.Len() + 8)
 	var i: I64 = 0
 	for i < b.Len() {
 		let c = b[i]
-		if c == 0u8 {
-			return .Err(NewError(.SqlSyntax, "migrate: NUL byte forbidden in SQL string literal"))
-		}
 		if c == b'\'' {
 			sb.Append("''")
 		} else {

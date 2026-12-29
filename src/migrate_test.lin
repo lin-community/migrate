@@ -572,3 +572,109 @@ fun TestConcurrentDualReplicaLockContentionUnderRace(t: ^testing.Test) {
 	let stillLocked = shared.WithRead((ex: ^MockExecutor) => ex.lockHeld)
 	t.Assert(!stillLocked)
 }
+
+@Test
+fun TestOptimizedSplitterLinterOverflowAndEscapeParity(t: ^testing.Test) {
+	// 1. Splitter edge cases: comments-only, arithmetic '-' & '/', trailing statement without ';'.
+	let limits = MigrateLimits.Default()
+	let emptyStmts = match SplitSqlStatements("-- header\n/* nested /* block */ */\n   \n", limits) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	t.Equal(emptyStmts.Len(), 0)
+
+	let arithSql = """
+		SELECT a - b / c FROM metrics WHERE note = 'x;y';
+		-- mid comment
+		UPDATE metrics SET v = v - 1
+		"""
+	let arithStmts = match SplitSqlStatements(arithSql, limits) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	t.Equal(arithStmts.Len(), 2)
+	t.Equal(arithStmts[0], "SELECT a - b / c FROM metrics WHERE note = 'x;y'")
+	t.Equal(arithStmts[1], "-- mid comment\nUPDATE metrics SET v = v - 1")
+
+	// 2. Rolling linter >16-token ALTER TABLE overflow fallback + trailing waiver clears warnings.
+	let longAlter = """
+		INSERT INTO audit_log (id, msg) VALUES (1, 'DROP TABLE fake;');
+		CREATE TABLE safe_tbl (id BIGINT PRIMARY KEY, a INT, b INT, c INT);
+		ALTER TABLE big_tbl
+			ADD COLUMN c1 INT DEFAULT 0,
+			ADD COLUMN c2 INT DEFAULT 0,
+			ADD COLUMN c3 INT DEFAULT 0,
+			ADD COLUMN c4 INT DEFAULT 0,
+			ADD COLUMN c5 INT NOT NULL,
+			DROP COLUMN old_col;
+		"""
+	let mLong = Migration{
+		version: 77
+		name: "long_alter"
+		upPath: "0077_long_alter.up.sql"
+		downPath: ""
+		upSql: longAlter
+		downSql: ""
+		sha256: ComputeMigrationSha256(longAlter)
+		isDialectOverride: false
+	}
+	let warns = CheckRollingSafety(mLong, .Postgres)
+	t.Equal(warns.Len(), 2)
+	t.Equal(warns[0].rule, "ROLL005")
+	t.Equal(warns[1].rule, "ROLL002")
+
+	// Waiver appearing AFTER the unsafe DDL must still suppress all warnings cleanly.
+	let waivedSql = longAlter + "\n-- migrate:allow-unsafe-rolling reason=verified-contract-phase\n"
+	let mWaived = Migration{
+		version: 78
+		name: "long_alter_waived"
+		upPath: "0078_long_alter_waived.up.sql"
+		downPath: ""
+		upSql: waivedSql
+		downSql: ""
+		sha256: ComputeMigrationSha256(waivedSql)
+		isDialectOverride: false
+	}
+	t.Equal(CheckRollingSafety(mWaived, .Postgres).Len(), 0)
+
+	// 3. EscapeSqlLiteral zero-alloc clean path, quote escaping, and NUL rejection.
+	t.Equal(
+		match EscapeSqlLiteral("clean_name_123") {
+			.Ok(s) => s
+			.Err(e) => panic e.message
+		},
+		"clean_name_123",
+	)
+	t.Equal(
+		match EscapeSqlLiteral("o'reilly's") {
+			.Ok(s) => s
+			.Err(e) => panic e.message
+		},
+		"o''reilly''s",
+	)
+	match EscapeSqlLiteral("bad\0nul") {
+		.Err(e) => t.Equal(e.kind, MigrateErrorKind.SqlSyntax)
+		.Ok(_) => t.Fail("expected NUL rejection in EscapeSqlLiteral")
+	}
+
+	// 4. Binary search FindMigrationByVersion across 50 migrations.
+	let migs = List[Migration].WithCapacity(50)
+	var v: I64 = 1
+	for v <= 50 {
+		migs.Push(Migration{
+			version: v * 10
+			name: "m${v}"
+			upPath: "m${v}.up.sql"
+			downPath: ""
+			upSql: "SELECT ${v};"
+			downSql: ""
+			sha256: ComputeMigrationSha256("SELECT ${v};")
+			isDialectOverride: false
+		})
+		v += 1
+	}
+	t.Equal(FindMigrationByVersion(migs.AsSlice(), 10), 0)
+	t.Equal(FindMigrationByVersion(migs.AsSlice(), 250), 24)
+	t.Equal(FindMigrationByVersion(migs.AsSlice(), 500), 49)
+	t.Equal(FindMigrationByVersion(migs.AsSlice(), 255), -1)
+}

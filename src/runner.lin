@@ -48,11 +48,15 @@ def RunnerConfig {
 /// Generates dialect-compatible DDL for the `_rail_migrations` tracking table.
 pub fun BuildSchemaTableDdl(dialect: SqlDialect, tableName: String) -> String ! MigrateError {
 	try ValidateSqlIdentifier(tableName)
+	let sb = StringBuilder.WithCapacity(tableName.Len() + 192)
+	sb.Append("CREATE TABLE IF NOT EXISTS ")
+	sb.Append(tableName)
 	match dialect {
-		.Postgres | .LinDb => .Ok("CREATE TABLE IF NOT EXISTS ${tableName} (version BIGINT PRIMARY KEY, name VARCHAR(128) NOT NULL, sha256 CHAR(64) NOT NULL, applied_at_ms BIGINT NOT NULL, duration_ms BIGINT NOT NULL, dirty BOOLEAN NOT NULL DEFAULT FALSE)")
-		.MySql => .Ok("CREATE TABLE IF NOT EXISTS ${tableName} (version BIGINT PRIMARY KEY, name VARCHAR(128) NOT NULL, sha256 CHAR(64) NOT NULL, applied_at_ms BIGINT NOT NULL, duration_ms BIGINT NOT NULL, dirty TINYINT(1) NOT NULL DEFAULT 0)")
-		.Sqlite => .Ok("CREATE TABLE IF NOT EXISTS ${tableName} (version INTEGER PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL, applied_at_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL, dirty INTEGER NOT NULL DEFAULT 0)")
+		.Postgres | .LinDb => sb.Append(" (version BIGINT PRIMARY KEY, name VARCHAR(128) NOT NULL, sha256 CHAR(64) NOT NULL, applied_at_ms BIGINT NOT NULL, duration_ms BIGINT NOT NULL, dirty BOOLEAN NOT NULL DEFAULT FALSE)")
+		.MySql => sb.Append(" (version BIGINT PRIMARY KEY, name VARCHAR(128) NOT NULL, sha256 CHAR(64) NOT NULL, applied_at_ms BIGINT NOT NULL, duration_ms BIGINT NOT NULL, dirty TINYINT(1) NOT NULL DEFAULT 0)")
+		.Sqlite => sb.Append(" (version INTEGER PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL, applied_at_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL, dirty INTEGER NOT NULL DEFAULT 0)")
 	}
+	.Ok(sb.Build())
 }
 
 /// Generates SQL inserting a migration row initially marked `dirty = true`.
@@ -60,22 +64,47 @@ pub fun BuildInsertDirtyRowSql(tableName: String, m: Migration, nowMs: I64) -> S
 	try ValidateSqlIdentifier(tableName)
 	let safeName = try EscapeSqlLiteral(m.name)
 	let safeSha = try EscapeSqlLiteral(m.sha256)
-	.Ok("INSERT INTO ${tableName} (version, name, sha256, applied_at_ms, duration_ms, dirty) VALUES (${m.version}, '${safeName}', '${safeSha}', ${nowMs}, 0, 1)")
+	let sb = StringBuilder.WithCapacity(tableName.Len() + safeName.Len() + safeSha.Len() + 128)
+	sb.Append("INSERT INTO ")
+	sb.Append(tableName)
+	sb.Append(" (version, name, sha256, applied_at_ms, duration_ms, dirty) VALUES (")
+	sb.AppendI64(m.version)
+	sb.Append(", '")
+	sb.Append(safeName)
+	sb.Append("', '")
+	sb.Append(safeSha)
+	sb.Append("', ")
+	sb.AppendI64(nowMs)
+	sb.Append(", 0, 1)")
+	.Ok(sb.Build())
 }
 
 /// Generates SQL marking an applied migration row clean (`dirty = false`) with elapsed `durationMs`.
 pub fun BuildMarkCleanRowSql(tableName: String, version: I64, durationMs: I64) -> String ! MigrateError {
 	try ValidateSqlIdentifier(tableName)
-	.Ok("UPDATE ${tableName} SET dirty = 0, duration_ms = ${durationMs} WHERE version = ${version}")
+	let sb = StringBuilder.WithCapacity(tableName.Len() + 72)
+	sb.Append("UPDATE ")
+	sb.Append(tableName)
+	sb.Append(" SET dirty = 0, duration_ms = ")
+	sb.AppendI64(durationMs)
+	sb.Append(" WHERE version = ")
+	sb.AppendI64(version)
+	.Ok(sb.Build())
 }
 
 /// Generates SQL deleting a rolled-back or manually cleaned migration row.
 pub fun BuildDeleteRowSql(tableName: String, version: I64) -> String ! MigrateError {
 	try ValidateSqlIdentifier(tableName)
-	.Ok("DELETE FROM ${tableName} WHERE version = ${version}")
+	let sb = StringBuilder.WithCapacity(tableName.Len() + 48)
+	sb.Append("DELETE FROM ")
+	sb.Append(tableName)
+	sb.Append(" WHERE version = ")
+	sb.AppendI64(version)
+	.Ok(sb.Build())
 }
 
 /// Zero-allocation case-insensitive ASCII check for `CONCURRENTLY` in any statement.
+@NoGC
 fun StatementsContainConcurrently(stmts: Slice[String]) -> Bool {
 	let pat = "CONCURRENTLY".Bytes()
 	let pl = pat.Len()
@@ -129,12 +158,19 @@ fun FindAppliedByVersion(applied: Slice[AppliedMigration], version: I64) -> I64 
 }
 
 fun FindMigrationByVersion(migs: Slice[Migration], version: I64) -> I64 {
-	var i: I64 = 0
-	for i < migs.Len() {
-		if migs[i].version == version {
-			return i
+	var lo: I64 = 0
+	var hi: I64 = migs.Len()
+	for lo < hi {
+		let mid = lo + (hi - lo) / 2
+		let mv = migs[mid].version
+		if mv == version {
+			return mid
 		}
-		i += 1
+		if mv < version {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
 	}
 	-1
 }
@@ -181,10 +217,7 @@ def MigrationRunner {
 		.Ok(.())
 	}
 
-	/// Verifies that no applied migration is `dirty`, no duplicate applied versions exist,
-	/// and every applied migration's SHA-256 matches the loaded source migration in constant time.
-	pub fun VerifyChecksums[E](self, exec: E) -> Unit ! MigrateError where E: MigrationExecutor {
-		let applied = try exec.QueryApplied()
+	fun VerifyChecksumsWithApplied(self, applied: Slice[AppliedMigration]) -> Unit ! MigrateError {
 		let migSl = self.migrations.AsSlice()
 		var i: I64 = 0
 		for i < applied.Len() {
@@ -226,6 +259,13 @@ def MigrationRunner {
 			i += 1
 		}
 		.Ok(.())
+	}
+
+	/// Verifies that no applied migration is `dirty`, no duplicate applied versions exist,
+	/// and every applied migration's SHA-256 matches the loaded source migration in constant time.
+	pub fun VerifyChecksums[E](self, exec: E) -> Unit ! MigrateError where E: MigrationExecutor {
+		let applied = try exec.QueryApplied()
+		self.VerifyChecksumsWithApplied(applied.AsSlice())
 	}
 
 	/// Rejects any unapplied source migration whose version is lower than the highest already-applied version.
@@ -323,9 +363,9 @@ def MigrationRunner {
 	/// Computes the exact ordered plan of pending migrations, split SQL statements, and
 	/// rolling-safety warnings without modifying the database.
 	pub fun DryRun[E](self, exec: E) -> List[DryRunStep] ! MigrateError where E: MigrationExecutor {
-		try self.VerifyChecksums(exec)
 		let applied = try exec.QueryApplied()
 		let appSl = applied.AsSlice()
+		try self.VerifyChecksumsWithApplied(appSl)
 		try self.CheckNoOutOfOrder(appSl)
 		let migSl = self.migrations.AsSlice()
 		let dialect = exec.Dialect()
@@ -373,10 +413,9 @@ def MigrationRunner {
 		}
 
 		try self.EnsureSchema(var exec)
-		try self.VerifyChecksums(exec)
-
 		let applied = try exec.QueryApplied()
 		let appSl = applied.AsSlice()
+		try self.VerifyChecksumsWithApplied(appSl)
 		try self.CheckNoOutOfOrder(appSl)
 		let migSl = self.migrations.AsSlice()
 		let dialect = exec.Dialect()
@@ -484,9 +523,9 @@ def MigrationRunner {
 		}
 
 		try self.EnsureSchema(var exec)
-		try self.VerifyChecksums(exec)
-
 		let applied = try exec.QueryApplied()
+		try self.VerifyChecksumsWithApplied(applied.AsSlice())
+
 		// Sort applied descending by version
 		let desc = List[AppliedMigration].WithCapacity(applied.Len())
 		var ai: I64 = 0
@@ -607,10 +646,9 @@ def MigrationRunner {
 		}
 
 		try self.EnsureSchema(var exec)
-		try self.VerifyChecksums(exec)
-
 		let applied = try exec.QueryApplied()
 		let appSl = applied.AsSlice()
+		try self.VerifyChecksumsWithApplied(appSl)
 		try self.CheckNoOutOfOrder(appSl)
 
 		var maxApplied: I64 = 0
@@ -896,39 +934,103 @@ def MockExecutor {
 	}
 
 	fun ApplyInternalStateMutation(var self, sql: String) -> Bool {
-		// Parse our own state-table INSERT / UPDATE / DELETE emitted by MigrationRunner
-		let insPrefix = "INSERT INTO ${self.tableName} (version, name, sha256, applied_at_ms, duration_ms, dirty) VALUES ("
-		if sql.StartsWith(insPrefix) {
-			let sb = sql.Bytes()
-			let rest = String.FromBytes(sb[insPrefix.Bytes().Len()..sb.Len()])
-			let parts = SplitMockValues(rest)
-			if parts.Len() >= 6 {
-				let ver = ParseI64Simple(parts[0])
-				let name = UnquoteMockStr(parts[1])
-				let sha = UnquoteMockStr(parts[2])
-				let atMs = ParseI64Simple(parts[3])
-				let durMs = ParseI64Simple(parts[4])
-				let dirty = ParseI64Simple(parts[5]) != 0
-				self.applied.Push(AppliedMigration{
-					version: ver
-					name: name
-					sha256: sha
-					appliedAtMs: atMs
-					durationMs: durMs
-					dirty: dirty
-				})
-				return true
-			}
+		let sb = sql.Bytes()
+		let n = sb.Len()
+		if n < 24 {
+			return false
 		}
-		let updPrefix = "UPDATE ${self.tableName} SET dirty = 0, duration_ms = "
-		if sql.StartsWith(updPrefix) {
-			match sql.IndexOf(" WHERE version = ") {
-				.Some(wPos) => {
-					let sb = sql.Bytes()
-					let durStr = String.FromBytes(sb[updPrefix.Bytes().Len()..wPos])
-					let verStr = String.FromBytes(sb[wPos + 17..sb.Len()])
-					let dur = ParseI64Simple(durStr)
-					let ver = ParseI64Simple(verStr)
+		let c0 = sb[0]
+		let tbl = self.tableName.Bytes()
+		let tLen = tbl.Len()
+		if c0 == b'I' {
+			// "INSERT INTO <tableName> (version, name, sha256, applied_at_ms, duration_ms, dirty) VALUES ("
+			let p1 = "INSERT INTO ".Bytes()
+			let p2 = " (version, name, sha256, applied_at_ms, duration_ms, dirty) VALUES (".Bytes()
+			let prefixLen = p1.Len() + tLen + p2.Len()
+			if n > prefixLen && BytesMatchAt(sb, 0, p1) && BytesMatchAt(sb, p1.Len(), tbl) &&
+					BytesMatchAt(sb, p1.Len() + tLen, p2) {
+				var end = n
+				if end > prefixLen && sb[end - 1] == b')' {
+					end -= 1
+				}
+				var fStart: Array[I64, 6] = [0, 0, 0, 0, 0, 0]
+				var fEnd: Array[I64, 6] = [0, 0, 0, 0, 0, 0]
+				var fc: I64 = 0
+				var cur = prefixLen
+				var inStr = false
+				var i = prefixLen
+				for i <= end {
+					if i < end && sb[i] == b'\'' {
+						inStr = !inStr
+					} else if i == end || (!inStr && sb[i] == b',') {
+						if fc < 6 {
+							var lo = cur
+							var hi = i
+							for lo < hi && (sb[lo] == b' ' || sb[lo] == b'\t' || sb[lo] == b'\r' || sb[lo] == b'\n') {
+								lo += 1
+							}
+							for hi > lo &&
+									(sb[hi - 1] == b' ' || sb[hi - 1] == b'\t' ||
+									sb[hi - 1] == b'\r' || sb[hi - 1] == b'\n') {
+								hi -= 1
+							}
+							fStart[fc] = lo
+							fEnd[fc] = hi
+						}
+						fc += 1
+						cur = i + 1
+					}
+					i += 1
+				}
+				if fc >= 6 {
+					let ver = ParseI64Range(sb, fStart[0], fEnd[0])
+					let nLo = if fEnd[1] - fStart[1] >= 2 && sb[fStart[1]] == b'\'' && sb[fEnd[1] - 1] == b'\'' {
+						fStart[1] + 1
+					} else {
+						fStart[1]
+					}
+					let nHi = if fEnd[1] - fStart[1] >= 2 && sb[fStart[1]] == b'\'' && sb[fEnd[1] - 1] == b'\'' {
+						fEnd[1] - 1
+					} else {
+						fEnd[1]
+					}
+					let sLo = if fEnd[2] - fStart[2] >= 2 && sb[fStart[2]] == b'\'' && sb[fEnd[2] - 1] == b'\'' {
+						fStart[2] + 1
+					} else {
+						fStart[2]
+					}
+					let sHi = if fEnd[2] - fStart[2] >= 2 && sb[fStart[2]] == b'\'' && sb[fEnd[2] - 1] == b'\'' {
+						fEnd[2] - 1
+					} else {
+						fEnd[2]
+					}
+					let atMs = ParseI64Range(sb, fStart[3], fEnd[3])
+					let durMs = ParseI64Range(sb, fStart[4], fEnd[4])
+					let dirty = ParseI64Range(sb, fStart[5], fEnd[5]) != 0
+					self.applied.Push(AppliedMigration{
+						version: ver
+						name: sql.Slice(nLo, nHi)
+						sha256: sql.Slice(sLo, sHi)
+						appliedAtMs: atMs
+						durationMs: durMs
+						dirty: dirty
+					})
+					return true
+				}
+			}
+			return false
+		}
+		if c0 == b'U' {
+			// "UPDATE <tableName> SET dirty = 0, duration_ms = <dur> WHERE version = <ver>"
+			let p1 = "UPDATE ".Bytes()
+			let p2 = " SET dirty = 0, duration_ms = ".Bytes()
+			let prefixLen = p1.Len() + tLen + p2.Len()
+			if n > prefixLen && BytesMatchAt(sb, 0, p1) && BytesMatchAt(sb, p1.Len(), tbl) &&
+					BytesMatchAt(sb, p1.Len() + tLen, p2) {
+				let wPos = FindBytesSubstr(sb, prefixLen, n, " WHERE version = ")
+				if wPos >= 0 {
+					let dur = ParseI64Range(sb, prefixLen, wPos)
+					let ver = ParseI64Range(sb, wPos + 17, n)
 					var i: I64 = 0
 					for i < self.applied.Len() {
 						if self.applied[i].version == ver {
@@ -941,63 +1043,56 @@ def MockExecutor {
 					}
 					return true
 				}
-				.None => {}
 			}
+			return false
 		}
-		let delPrefix = "DELETE FROM ${self.tableName} WHERE version = "
-		if sql.StartsWith(delPrefix) {
-			let sb = sql.Bytes()
-			let ver = ParseI64Simple(String.FromBytes(sb[delPrefix.Bytes().Len()..sb.Len()]))
-			let kept = List[AppliedMigration].WithCapacity(self.applied.Len())
-			var i: I64 = 0
-			for i < self.applied.Len() {
-				if self.applied[i].version != ver {
-					kept.Push(self.applied[i])
+		if c0 == b'D' {
+			// "DELETE FROM <tableName> WHERE version = <ver>"
+			let p1 = "DELETE FROM ".Bytes()
+			let p2 = " WHERE version = ".Bytes()
+			let prefixLen = p1.Len() + tLen + p2.Len()
+			if n > prefixLen && BytesMatchAt(sb, 0, p1) && BytesMatchAt(sb, p1.Len(), tbl) &&
+					BytesMatchAt(sb, p1.Len() + tLen, p2) {
+				let ver = ParseI64Range(sb, prefixLen, n)
+				let kept = List[AppliedMigration].WithCapacity(self.applied.Len())
+				var i: I64 = 0
+				for i < self.applied.Len() {
+					if self.applied[i].version != ver {
+						kept.Push(self.applied[i])
+					}
+					i += 1
 				}
-				i += 1
+				self.applied = kept
+				return true
 			}
-			self.applied = kept
-			return true
 		}
 		false
 	}
 }
 
-fun SplitMockValues(s: String) -> List[String] {
-	let b = s.Bytes()
-	var end = b.Len()
-	if end > 0 && b[end - 1] == b')' {
-		end -= 1
+@Inline
+@NoGC
+fun BytesMatchAt(hay: Slice[U8], off: I64, pat: Slice[U8]) -> Bool {
+	let pl = pat.Len()
+	if off + pl > hay.Len() {
+		return false
 	}
-	let out = List[String].WithCapacity(6)
-	var start: I64 = 0
-	var inStr = false
 	var i: I64 = 0
-	for i <= end {
-		if i < end && b[i] == b'\'' {
-			inStr = !inStr
-		} else if i == end || (!inStr && b[i] == b',') {
-			out.Push(TrimAsciiSlice(b, start, i))
-			start = i + 1
+	for i < pl {
+		if hay[off + i] != pat[i] {
+			return false
 		}
 		i += 1
 	}
-	out
+	true
 }
 
-fun UnquoteMockStr(s: String) -> String {
-	let b = s.Bytes()
-	if b.Len() >= 2 && b[0] == b'\'' && b[b.Len() - 1] == b'\'' {
-		return String.FromBytes(b[1..b.Len() - 1])
-	}
-	s
-}
-
-fun ParseI64Simple(s: String) -> I64 {
-	let b = s.Bytes()
+@Inline
+@NoGC
+fun ParseI64Range(b: Slice[U8], start: I64, end: I64) -> I64 {
 	var acc: I64 = 0
-	var i: I64 = 0
-	for i < b.Len() {
+	var i = start
+	for i < end {
 		let c = b[i]
 		if c >= b'0' && c <= b'9' {
 			acc = acc * 10 + (c - b'0') as I64
