@@ -149,12 +149,22 @@ pub struct MigrationRunner {
 def MigrationRunner {
 	pub fun New(config: RunnerConfig, migrations: List[Migration]) -> MigrationRunner ! MigrateError {
 		try config.Validate()
+		if migrations.Len() > 0 && migrations[0].version <= 0 {
+			return .Err(NewVersionError(.InvalidStep, migrations[0].version, "migrate: migration version must be > 0"))
+		}
 		// Verify strictly increasing versions
 		var i: I64 = 1
 		for i < migrations.Len() {
-			if migrations[i].version <= migrations[i - 1].version {
+			if migrations[i].version == migrations[i - 1].version {
 				return .Err(NewVersionError(
 					.DuplicateVersion,
+					migrations[i].version,
+					"migrate: duplicate migration version ${migrations[i].version}",
+				))
+			}
+			if migrations[i].version < migrations[i - 1].version {
+				return .Err(NewVersionError(
+					.InvalidStep,
 					migrations[i].version,
 					"migrate: migrations must be strictly sorted by ascending version",
 				))
@@ -171,14 +181,25 @@ def MigrationRunner {
 		.Ok(.())
 	}
 
-	/// Verifies that no applied migration is `dirty` and that every applied migration's SHA-256
-	/// matches the loaded source migration in constant time.
+	/// Verifies that no applied migration is `dirty`, no duplicate applied versions exist,
+	/// and every applied migration's SHA-256 matches the loaded source migration in constant time.
 	pub fun VerifyChecksums[E](self, exec: E) -> Unit ! MigrateError where E: MigrationExecutor {
 		let applied = try exec.QueryApplied()
 		let migSl = self.migrations.AsSlice()
 		var i: I64 = 0
 		for i < applied.Len() {
 			let a = applied[i]
+			var prev: I64 = 0
+			for prev < i {
+				if applied[prev].version == a.version {
+					return .Err(NewVersionError(
+						.DuplicateVersion,
+						a.version,
+						"migrate: duplicate applied migration version ${a.version} in state table",
+					))
+				}
+				prev += 1
+			}
 			if a.dirty {
 				return .Err(NewVersionError(
 					.DirtyDatabase,
@@ -203,6 +224,35 @@ def MigrationRunner {
 				))
 			}
 			i += 1
+		}
+		.Ok(.())
+	}
+
+	/// Rejects any unapplied source migration whose version is lower than the highest already-applied version.
+	fun CheckNoOutOfOrder(self, applied: Slice[AppliedMigration]) -> Unit ! MigrateError {
+		var maxApplied: I64 = 0
+		var i: I64 = 0
+		for i < applied.Len() {
+			if applied[i].version > maxApplied {
+				maxApplied = applied[i].version
+			}
+			i += 1
+		}
+		if maxApplied == 0 {
+			return .Ok(.())
+		}
+		let migSl = self.migrations.AsSlice()
+		var mIdx: I64 = 0
+		for mIdx < migSl.Len() {
+			let m = migSl[mIdx]
+			if m.version < maxApplied && FindAppliedByVersion(applied, m.version) < 0 {
+				return .Err(NewVersionError(
+					.InvalidStep,
+					m.version,
+					"migrate: out-of-order unapplied migration v${m.version} (${m.name}) is lower than applied v${maxApplied}",
+				))
+			}
+			mIdx += 1
 		}
 		.Ok(.())
 	}
@@ -276,6 +326,7 @@ def MigrationRunner {
 		try self.VerifyChecksums(exec)
 		let applied = try exec.QueryApplied()
 		let appSl = applied.AsSlice()
+		try self.CheckNoOutOfOrder(appSl)
 		let migSl = self.migrations.AsSlice()
 		let dialect = exec.Dialect()
 		let plan = List[DryRunStep].New()
@@ -326,6 +377,7 @@ def MigrationRunner {
 
 		let applied = try exec.QueryApplied()
 		let appSl = applied.AsSlice()
+		try self.CheckNoOutOfOrder(appSl)
 		let migSl = self.migrations.AsSlice()
 		let dialect = exec.Dialect()
 
@@ -464,6 +516,238 @@ def MigrationRunner {
 		}
 		var k: I64 = 0
 		for k < targetCount {
+			let a = desc[k]
+			let mIdx = FindMigrationByVersion(migSl, a.version)
+			if mIdx < 0 {
+				return .Err(NewVersionError(.NotFound, a.version, "migrate: cannot roll back v${a.version}; missing from source"))
+			}
+			let m = migSl[mIdx]
+			if m.downPath == "" {
+				return .Err(NewVersionError(.MissingDownFile, m.version, "migrate: v${m.version} (${m.name}) has no .down.sql file"))
+			}
+			let stmts = try SplitSqlStatements(m.downSql, self.config.limits)
+			let useTx = !(dialect == .Postgres && StatementsContainConcurrently(stmts.AsSlice()))
+			if useTx {
+				try exec.Begin()
+			}
+			var sIdx: I64 = 0
+			for sIdx < stmts.Len() {
+				match exec.Exec(stmts[sIdx]) {
+					.Ok(_) => {}
+					.Err(e) => {
+						if useTx {
+							_ = exec.Rollback()
+						}
+						return .Err(NewVersionError(
+							.ExecutionFailed,
+							m.version,
+							"migrate: rollback v${m.version} failed on stmt #${sIdx + 1}: ${e.message}",
+						))
+					}
+				}
+				sIdx += 1
+			}
+			let delSql = try BuildDeleteRowSql(self.config.tableName, m.version)
+			if useTx {
+				match exec.Exec(delSql) {
+					.Ok(_) => {}
+					.Err(e) => {
+						_ = exec.Rollback()
+						return .Err(NewVersionError(
+							.ExecutionFailed,
+							m.version,
+							"migrate: failed deleting v${m.version} record: ${e.message}",
+						))
+					}
+				}
+				try exec.Commit()
+			} else {
+				try exec.Exec(delSql)
+			}
+			rolled.Push(m.version)
+			k += 1
+		}
+
+		let totalDur = exec.NowMillis() - startTotal
+		.Ok(MigrateReport{
+			appliedCount: 0
+			rolledBackCount: rolled.Len()
+			versions: rolled
+			totalDurationMs: if totalDur < 0 { 0 } else { totalDur }
+		})
+	}
+
+	/// Migrates either forward or backward to reach exact `targetVersion` (`0` rolls back all applied migrations).
+	///
+	/// Fails closed on negative `targetVersion`, unknown non-zero `targetVersion`, dirty state,
+	/// checksum mismatch, out-of-order migrations, or missing `.down.sql` when rolling back.
+	pub fun MigrateTo[E](
+		self,
+		var exec: E,
+		targetVersion: I64,
+	) -> MigrateReport ! MigrateError where E: MigrationExecutor {
+		if targetVersion < 0 {
+			return .Err(NewError(.InvalidStep, "migrate: targetVersion must be >= 0"))
+		}
+		let migSl = self.migrations.AsSlice()
+		if targetVersion > 0 && FindMigrationByVersion(migSl, targetVersion) < 0 {
+			return .Err(NewVersionError(
+				.NotFound,
+				targetVersion,
+				"migrate: targetVersion ${targetVersion} not found in migration source",
+			))
+		}
+		let startTotal = exec.NowMillis()
+		let acquired = try exec.AcquireLock(self.config.lock, startTotal)
+		if !acquired {
+			return .Err(NewError(.LockTimeout, "migrate: failed to acquire migration lock '${self.config.lock.lockName}'"))
+		}
+		defer {
+			_ = exec.ReleaseLock(self.config.lock)
+		}
+
+		try self.EnsureSchema(var exec)
+		try self.VerifyChecksums(exec)
+
+		let applied = try exec.QueryApplied()
+		let appSl = applied.AsSlice()
+		try self.CheckNoOutOfOrder(appSl)
+
+		var maxApplied: I64 = 0
+		var ai: I64 = 0
+		for ai < appSl.Len() {
+			if appSl[ai].version > maxApplied {
+				maxApplied = appSl[ai].version
+			}
+			ai += 1
+		}
+
+		let dialect = exec.Dialect()
+		if targetVersion == maxApplied {
+			let totalDur = exec.NowMillis() - startTotal
+			return .Ok(MigrateReport{
+				appliedCount: 0
+				rolledBackCount: 0
+				versions: []
+				totalDurationMs: if totalDur < 0 { 0 } else { totalDur }
+			})
+		}
+
+		if targetVersion > maxApplied {
+			let pending = List[Migration].New()
+			var i: I64 = 0
+			for i < migSl.Len() {
+				let m = migSl[i]
+				if m.version <= targetVersion && FindAppliedByVersion(appSl, m.version) < 0 {
+					if self.config.enforceRollingSafety {
+						let warns = CheckRollingSafety(m, dialect)
+						var w: I64 = 0
+						for w < warns.Len() {
+							if warns[w].severity == .Error {
+								return .Err(NewVersionError(
+									.UnsafeRolling,
+									m.version,
+									"migrate: unsafe rolling DDL in v${m.version} (${warns[w].rule} line ${warns[w].line}): ${warns[w].message}",
+								))
+							}
+							w += 1
+						}
+					}
+					pending.Push(m)
+				}
+				i += 1
+			}
+
+			let appliedVers = List[I64].WithCapacity(pending.Len())
+			var p: I64 = 0
+			for p < pending.Len() {
+				let m = pending[p]
+				let stmts = try SplitSqlStatements(m.upSql, self.config.limits)
+				let useTx = !(dialect == .Postgres && StatementsContainConcurrently(stmts.AsSlice()))
+				let t0 = exec.NowMillis()
+
+				let dirtySql = try BuildInsertDirtyRowSql(self.config.tableName, m, t0)
+				try exec.Exec(dirtySql)
+
+				if useTx {
+					try exec.Begin()
+				}
+				var sIdx: I64 = 0
+				for sIdx < stmts.Len() {
+					match exec.Exec(stmts[sIdx]) {
+						.Ok(_) => {}
+						.Err(e) => {
+							if useTx {
+								_ = exec.Rollback()
+							}
+							return .Err(NewVersionError(
+								.ExecutionFailed,
+								m.version,
+								"migrate: v${m.version} (${m.name}) failed on stmt #${sIdx + 1}: ${e.message}",
+							))
+						}
+					}
+					sIdx += 1
+				}
+				let elapsed = exec.NowMillis() - t0
+				let cleanSql = try BuildMarkCleanRowSql(
+					self.config.tableName,
+					m.version,
+					if elapsed < 0 { 0 } else { elapsed },
+				)
+				if useTx {
+					match exec.Exec(cleanSql) {
+						.Ok(_) => {}
+						.Err(e) => {
+							_ = exec.Rollback()
+							return .Err(NewVersionError(
+								.ExecutionFailed,
+								m.version,
+								"migrate: failed marking v${m.version} clean: ${e.message}",
+							))
+						}
+					}
+					try exec.Commit()
+				} else {
+					try exec.Exec(cleanSql)
+				}
+				appliedVers.Push(m.version)
+				p += 1
+			}
+
+			let totalDur = exec.NowMillis() - startTotal
+			return .Ok(MigrateReport{
+				appliedCount: appliedVers.Len()
+				rolledBackCount: 0
+				versions: appliedVers
+				totalDurationMs: if totalDur < 0 { 0 } else { totalDur }
+			})
+		}
+
+		// targetVersion < maxApplied: roll back all applied versions > targetVersion in descending order
+		let desc = List[AppliedMigration].WithCapacity(appSl.Len())
+		var di: I64 = 0
+		for di < appSl.Len() {
+			if appSl[di].version > targetVersion {
+				desc.Push(appSl[di])
+			}
+			di += 1
+		}
+		var x: I64 = 1
+		for x < desc.Len() {
+			let key = desc[x]
+			var y = x - 1
+			for y >= 0 && desc[y].version < key.version {
+				desc[y + 1] = desc[y]
+				y -= 1
+			}
+			desc[y + 1] = key
+			x += 1
+		}
+
+		let rolled = List[I64].WithCapacity(desc.Len())
+		var k: I64 = 0
+		for k < desc.Len() {
 			let a = desc[k]
 			let mIdx = FindMigrationByVersion(migSl, a.version)
 			if mIdx < 0 {

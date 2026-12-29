@@ -1,0 +1,374 @@
+//! Migration Integrity & Safety Torture Suite:
+//! - Checksum tamper detection (in-memory & on-disk via Windows-safe `t.TempDir()`, 0 `/tmp` hardcoding)
+//! - Duplicate version & out-of-order version fail-closed rejection
+//! - Dirty / failed mid-migration state recovery & rollback behavior
+//! - Paired Up/Down idempotent round-trip + `MigrateTo` (`TargetVersion`) partial up/down
+//! - 8-coroutine concurrent `--race` lock guard contention test
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.sync
+import std.testing
+
+fun MakeTortureMigration(version: I64, name: String, upSql: String, downSql: String) -> Migration {
+	Migration{
+		version: version
+		name: name
+		upPath: "${version}_${name}.up.sql"
+		downPath: if downSql.Bytes().Len() > 0 {
+			"${version}_${name}.down.sql"
+		} else {
+			""
+		}
+		upSql: upSql
+		downSql: downSql
+		sha256: ComputeMigrationSha256(upSql)
+		isDialectOverride: false
+	}
+}
+
+@Test
+fun TestTortureChecksumTamperOutOfOrderAndDuplicateRejection(t: ^testing.Test) {
+	let m1 = MakeTortureMigration(1, "init_users", "CREATE TABLE users (id BIGINT PRIMARY KEY);", "DROP TABLE users;")
+	let m2 = MakeTortureMigration(2, "init_posts", "CREATE TABLE posts (id BIGINT PRIMARY KEY);", "DROP TABLE posts;")
+	let m3 = MakeTortureMigration(3, "init_tags", "CREATE TABLE tags (id BIGINT PRIMARY KEY);", "DROP TABLE tags;")
+
+	// 1) MigrationRunner.New rejects non-positive, duplicate, and unsorted/out-of-order versions.
+	let cfg = RunnerConfig.Default("pod-integrity")
+	t.Assert(IsMigErr(MigrationRunner.New(cfg, [MakeTortureMigration(0, "zero", "SELECT 1;", "")]), .InvalidStep))
+	t.Assert(IsMigErr(MigrationRunner.New(cfg, [MakeTortureMigration(-1, "neg", "SELECT 1;", "")]), .InvalidStep))
+	t.Assert(IsMigErr(MigrationRunner.New(cfg, [m1, m1]), .DuplicateVersion))
+	t.Assert(IsMigErr(MigrationRunner.New(cfg, [m2, m1]), .InvalidStep))
+
+	// 2) Apply v1 and v3 (simulating a DB already at v3); injecting unapplied v2 MUST fail closed as out-of-order!
+	let r13 = match MigrationRunner.New(cfg, [m1, m3]) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	var exec = MockExecutor.New(.Postgres)
+	let rep13 = match r13.MigrateUp(var exec) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Equal(rep13.appliedCount, 2)
+
+	let r123 = match MigrationRunner.New(cfg, [m1, m2, m3]) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Assert(IsMigErr(r123.DryRun(exec), .InvalidStep))
+	t.Assert(IsMigErr(r123.MigrateUp(var exec), .InvalidStep))
+	t.Assert(IsMigErr(r123.MigrateTo(var exec, 3), .InvalidStep))
+	t.Equal(exec.applied.Len(), 2, "out-of-order v2 must never be silently applied")
+
+	// 3) Duplicate applied row in DB state table MUST fail closed with DuplicateVersion.
+	var execDup = MockExecutor.New(.Postgres)
+	_ = match r13.MigrateUp(var execDup) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+	execDup.applied.Push(execDup.applied[0])
+	t.Assert(IsMigErr(r13.VerifyChecksums(execDup), .DuplicateVersion))
+	t.Assert(IsMigErr(r13.MigrateUp(var execDup), .DuplicateVersion))
+
+	// 4) Editing an already-applied migration SQL (even by 1 character) MUST fail closed with ChecksumMismatch,
+	//    never silently skip or re-apply!
+	let m1Edited = MakeTortureMigration(
+		1,
+		"init_users",
+		"CREATE TABLE users (id BIGINT PRIMARY KEY, bio TEXT);",
+		"DROP TABLE users;",
+	)
+	let rTampered = match MigrationRunner.New(cfg, [m1Edited, m3]) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	let sqlBefore = exec.executedSql.Len()
+	t.Assert(IsMigErr(rTampered.VerifyChecksums(exec), .ChecksumMismatch))
+	t.Assert(IsMigErr(rTampered.MigrateUp(var exec), .ChecksumMismatch))
+	t.Assert(IsMigErr(rTampered.MigrateTo(var exec, 3), .ChecksumMismatch))
+	t.Assert(IsMigErr(rTampered.MigrateDown(var exec, 1), .ChecksumMismatch))
+	// Only EnsureSchema DDL may run before VerifyChecksums fails; tampered migration SQL must NEVER execute!
+	var si = sqlBefore
+	for si < exec.executedSql.Len() {
+		t.Assert(match exec.executedSql[si].IndexOf("bio TEXT") {
+			.Some(_) => false
+			.None => true
+		})
+		si += 1
+	}
+}
+
+@Test
+fun TestTorturePairedUpDownIdempotentRoundTripAndTargetVersion(t: ^testing.Test) {
+	let m1 = MakeTortureMigration(1, "users", "CREATE TABLE users (id INT);", "DROP TABLE users;")
+	let m2 = MakeTortureMigration(2, "posts", "CREATE TABLE posts (id INT);", "DROP TABLE posts;")
+	let m3 = MakeTortureMigration(3, "comments", "CREATE TABLE comments (id INT);", "DROP TABLE comments;")
+	let runner = match MigrationRunner.New(RunnerConfig.Default("pod-target"), [m1, m2, m3]) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	var exec = MockExecutor.New(.Postgres)
+
+	// Invalid targets MUST fail closed.
+	t.Assert(IsMigErr(runner.MigrateTo(var exec, -1), .InvalidStep))
+	t.Assert(IsMigErr(runner.MigrateTo(var exec, 999), .NotFound))
+
+	// Partial UP: 0 -> 2
+	let up2 = match runner.MigrateTo(var exec, 2) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Equal(up2.appliedCount, 2)
+	t.Equal(up2.rolledBackCount, 0)
+	t.Equal(up2.versions.Len(), 2)
+	t.Equal(up2.versions[0], 1)
+	t.Equal(up2.versions[1], 2)
+	t.Equal(exec.applied.Len(), 2)
+
+	// Idempotent MigrateTo(2) when already at 2 -> 0 changes
+	let noop2 = match runner.MigrateTo(var exec, 2) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Equal(noop2.appliedCount, 0)
+	t.Equal(noop2.rolledBackCount, 0)
+
+	// Partial UP: 2 -> 3
+	let up3 = match runner.MigrateTo(var exec, 3) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Equal(up3.appliedCount, 1)
+	t.Equal(up3.versions[0], 3)
+	t.Equal(exec.applied.Len(), 3)
+
+	// Partial DOWN: 3 -> 1 (rolls back v3 then v2)
+	let down1 = match runner.MigrateTo(var exec, 1) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Equal(down1.appliedCount, 0)
+	t.Equal(down1.rolledBackCount, 2)
+	t.Equal(down1.versions[0], 3)
+	t.Equal(down1.versions[1], 2)
+	t.Equal(exec.applied.Len(), 1)
+	t.Equal(exec.applied[0].version, 1)
+
+	// Full DOWN: 1 -> 0
+	let down0 = match runner.MigrateTo(var exec, 0) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Equal(down0.rolledBackCount, 1)
+	t.Equal(down0.versions[0], 1)
+	t.Equal(exec.applied.Len(), 0)
+
+	// Full round-trip back UP: 0 -> 3, then idempotent MigrateUp -> 0
+	let roundUp = match runner.MigrateUp(var exec) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Equal(roundUp.appliedCount, 3)
+	let idemUp = match runner.MigrateUp(var exec) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Equal(idemUp.appliedCount, 0)
+	_ = match runner.VerifyChecksums(exec) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+	t.Assert(!exec.lockHeld)
+}
+
+@Test
+fun TestTortureMidMigrationDirtyRecoveryAndDownFailureRollback(t: ^testing.Test) {
+	let m1 = MakeTortureMigration(1, "base", "CREATE TABLE base (id INT);", "DROP TABLE base;")
+	let m2 = MakeTortureMigration(
+		2,
+		"multi_stmt",
+		"CREATE TABLE step_a (id INT); CREATE TABLE step_b_boom (id INT);",
+		"DROP TABLE step_b_boom; DROP TABLE step_a;",
+	)
+	let runner = match MigrationRunner.New(RunnerConfig.Default("pod-dirty"), [m1, m2]) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	var exec = MockExecutor.New(.Postgres)
+
+	// Fail mid-migration on stmt #2 of v2 -> tx rolls back, v2 stays DIRTY, lock is released!
+	exec.failOnSubstr = "step_b_boom"
+	t.Assert(IsMigErr(runner.MigrateUp(var exec), .ExecutionFailed))
+	t.Assert(!exec.lockHeld)
+	t.Assert(!exec.inTx)
+	t.Equal(exec.applied.Len(), 2)
+	t.Assert(!exec.applied[0].dirty)
+	t.Assert(exec.applied[1].dirty)
+
+	// All runner operations MUST fail closed with DirtyDatabase while v2 is dirty.
+	exec.failOnSubstr = ""
+	t.Assert(IsMigErr(runner.MigrateUp(var exec), .DirtyDatabase))
+	t.Assert(IsMigErr(runner.MigrateDown(var exec, 1), .DirtyDatabase))
+	t.Assert(IsMigErr(runner.MigrateTo(var exec, 1), .DirtyDatabase))
+	t.Assert(IsMigErr(runner.DryRun(exec), .DirtyDatabase))
+
+	// Operator recovery option A: ForceClean(2, true) marks v2 clean (e.g. after manual DB completion)
+	_ = match runner.ForceClean(var exec, 2, true) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+	_ = match runner.VerifyChecksums(exec) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+
+	// Mid-rollback failure on stmt #2 of v2.down -> tx rolls back, v2 stays cleanly applied!
+	exec.failOnSubstr = "DROP TABLE step_a"
+	t.Assert(IsMigErr(runner.MigrateTo(var exec, 1), .ExecutionFailed))
+	t.Assert(!exec.lockHeld)
+	t.Assert(!exec.inTx)
+	t.Equal(exec.applied.Len(), 2, "failed rollback must keep v2 recorded as applied")
+	t.Assert(!exec.applied[1].dirty)
+
+	// Clear fault -> rollback succeeds cleanly
+	exec.failOnSubstr = ""
+	let downOk = match runner.MigrateTo(var exec, 1) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Equal(downOk.rolledBackCount, 1)
+	t.Equal(exec.applied.Len(), 1)
+}
+
+@When(BuildTarget.HAS_FS)
+@Test
+fun TestTortureTempDirFilesystemLoadAndOnDiskTamperDetection(t: ^testing.Test) {
+	// Strictly Windows-safe temporary directory via t.TempDir() — zero hardcoded /tmp paths!
+	let dir = t.TempDir()
+	let f1Up = "${dir}/0001_create_accounts.up.sql"
+	let f1Down = "${dir}/0001_create_accounts.down.sql"
+	let f2Up = "${dir}/0002_add_ledger.up.sql"
+	let f2Down = "${dir}/0002_add_ledger.down.sql"
+
+	_ = match fs.WriteText(f1Up, "CREATE TABLE accounts (id BIGINT PRIMARY KEY, name TEXT NOT NULL);\n") {
+		.Ok(_) => 0
+		.Err(e) => panic e.ToString()
+	}
+	_ = match fs.WriteText(f1Down, "DROP TABLE accounts;\n") {
+		.Ok(_) => 0
+		.Err(e) => panic e.ToString()
+	}
+	_ = match fs.WriteText(f2Up, "CREATE TABLE ledger (id BIGINT PRIMARY KEY, account_id BIGINT NOT NULL);\n") {
+		.Ok(_) => 0
+		.Err(e) => panic e.ToString()
+	}
+	_ = match fs.WriteText(f2Down, "DROP TABLE ledger;\n") {
+		.Ok(_) => 0
+		.Err(e) => panic e.ToString()
+	}
+
+	let migs = match LoadFromDir(dir, .Postgres) {
+		.Ok(ms) => ms
+		.Err(e) => panic e.message
+	}
+	t.Equal(migs.Len(), 2)
+	let runner = match MigrationRunner.New(RunnerConfig.Default("pod-fs"), migs) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	var exec = MockExecutor.New(.Postgres)
+	let rep = match runner.MigrateUp(var exec) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Equal(rep.appliedCount, 2)
+
+	// Tamper with already-applied 0001_create_accounts.up.sql on disk -> reload MUST fail closed with ChecksumMismatch!
+	_ = match fs.WriteText(f1Up, "CREATE TABLE accounts (id BIGINT PRIMARY KEY, name TEXT NOT NULL, hacked BOOLEAN);\n") {
+		.Ok(_) => 0
+		.Err(e) => panic e.ToString()
+	}
+	let reloaded = match LoadFromDir(dir, .Postgres) {
+		.Ok(ms) => ms
+		.Err(e) => panic e.message
+	}
+	let runnerTampered = match MigrationRunner.New(RunnerConfig.Default("pod-fs-2"), reloaded) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Assert(IsMigErr(runnerTampered.VerifyChecksums(exec), .ChecksumMismatch))
+	t.Assert(IsMigErr(runnerTampered.MigrateUp(var exec), .ChecksumMismatch))
+
+	// Duplicate version on disk in a fresh TempDir MUST fail closed with DuplicateVersion.
+	let dupDir = t.TempDir()
+	_ = match fs.WriteText("${dupDir}/0001_first.up.sql", "SELECT 1;\n") {
+		.Ok(_) => 0
+		.Err(e) => panic e.ToString()
+	}
+	_ = match fs.WriteText("${dupDir}/0001_second.up.sql", "SELECT 2;\n") {
+		.Ok(_) => 0
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(IsMigErr(LoadFromDir(dupDir, .Postgres), .DuplicateVersion))
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestTorture8ReplicaConcurrentLockGuardRace(t: ^testing.Test) {
+	let m1 = MakeTortureMigration(1, "v1", "CREATE TABLE t1 (id INT);", "DROP TABLE t1;")
+	let m2 = MakeTortureMigration(2, "v2", "CREATE TABLE t2 (id INT);", "DROP TABLE t2;")
+	let m3 = MakeTortureMigration(3, "v3", "CREATE TABLE t3 (id INT);", "DROP TABLE t3;")
+	let migs = [m1, m2, m3]
+	let shared = box sync.RwLock[MockExecutor].New(MockExecutor.New(.Postgres))
+
+	let replicas: I64 = 8
+	let tasks: List[Task[I64]] = []
+	var r: I64 = 0
+	for r < replicas {
+		let rid = r
+		let runner = match MigrationRunner.New(RunnerConfig.Default("replica-${rid}"), migs) {
+			.Ok(rn) => rn
+			.Err(e) => panic e.message
+		}
+		tasks.Push(spawn {
+			var h = SharedMockHandle{ mu: shared; holdMs: 2 }
+			match runner.MigrateUp(var h) {
+				.Ok(rep) => rep.appliedCount
+				.Err(e) => if e.kind == .LockTimeout { -1 } else { -2 }
+			}
+		})
+		r += 1
+	}
+
+	var totalApplied: I64 = 0
+	var lockTimeouts: I64 = 0
+	var i: I64 = 0
+	for i < tasks.Len() {
+		let res = tasks[i].Join()
+		t.Assert(res != -2, "replica encountered unexpected non-lock error")
+		if res > 0 {
+			totalApplied += res
+		} else if res == -1 {
+			lockTimeouts += 1
+		}
+		i += 1
+	}
+	t.Equal(totalApplied, 3, "each of the 3 migrations must be applied exactly once across all 8 replicas")
+	t.Assert(lockTimeouts >= 0)
+
+	let checkRunner = match MigrationRunner.New(RunnerConfig.Default("verifier"), migs) {
+		.Ok(rn) => rn
+		.Err(e) => panic e.message
+	}
+	let hVerify = SharedMockHandle{ mu: shared; holdMs: 0 }
+	_ = match checkRunner.VerifyChecksums(hVerify) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+	let appliedCount = shared.WithRead((ex: ^MockExecutor) => ex.applied.Len())
+	t.Equal(appliedCount, 3)
+	let lockedAfter = shared.WithRead((ex: ^MockExecutor) => ex.lockHeld)
+	t.Assert(!lockedAfter, "migration lock must be released after all replicas finish")
+}
