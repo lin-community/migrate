@@ -1,0 +1,445 @@
+//! Zero-downtime rolling-deployment DDL static safety linter (`CheckRollingSafety`).
+//! Uses zero-allocation byte-span tokenization (skipping quoted string literals and dollar-quotes
+//! to avoid false positives) to catch destructive or lock-blocking DDLs that break dual-version
+//! rolling releases, while supporting audited waivers via `-- migrate:allow-unsafe-rolling reason=...`.
+
+struct SqlTokSpan {
+	start: I64
+	end: I64
+	line: I64
+	isSemi: Bool
+	isQuotedIdent: Bool
+}
+
+fun IsIdentStartByte(c: U8) -> Bool {
+	(c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_'
+}
+
+fun IsIdentContByte(c: U8) -> Bool {
+	IsIdentStartByte(c) || (c >= b'0' && c <= b'9')
+}
+
+/// Zero-allocation case-insensitive ASCII keyword match against an uppercase literal `kw`.
+@Inline
+fun TokEqUpper(b: Slice[U8], tok: SqlTokSpan, kw: String) -> Bool {
+	if tok.isSemi || tok.isQuotedIdent {
+		return false
+	}
+	let kb = kw.Bytes()
+	let kl = kb.Len()
+	if tok.end - tok.start != kl {
+		return false
+	}
+	var i: I64 = 0
+	for i < kl {
+		var c = b[tok.start + i]
+		if c >= b'a' && c <= b'z' {
+			c = c - 32u8
+		}
+		if c != kb[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun FindBytesSubstr(b: Slice[U8], start: I64, end: I64, pat: String) -> I64 {
+	let pb = pat.Bytes()
+	let pl = pb.Len()
+	if pl == 0 || end - start < pl {
+		return -1
+	}
+	let last = end - pl
+	var i = start
+	for i <= last {
+		if b[i] == pb[0] {
+			var ok = true
+			var k: I64 = 1
+			for k < pl {
+				if b[i + k] != pb[k] {
+					ok = false
+					break
+				}
+				k += 1
+			}
+			if ok {
+				return i
+			}
+		}
+		i += 1
+	}
+	-1
+}
+
+/// Zero-allocation check for a valid audited waiver comment:
+/// `-- migrate:allow-unsafe-rolling reason=<at least 3 non-space bytes>`.
+fun HasValidRollingWaiver(b: Slice[U8]) -> Bool {
+	let n = b.Len()
+	var i: I64 = 0
+	for i < n {
+		if b[i] == b'-' && HasBytes(n, i + 1, 1) && b[i + 1] == b'-' {
+			var end = i + 2
+			for end < n && b[end] != b'\n' {
+				end += 1
+			}
+			let pos = FindBytesSubstr(b, i + 2, end, "migrate:allow-unsafe-rolling")
+			if pos >= 0 {
+				let rPos = FindBytesSubstr(b, pos + 28, end, "reason=")
+				if rPos >= 0 {
+					var rs = rPos + 7
+					for rs < end && (b[rs] == b' ' || b[rs] == b'\t') {
+						rs += 1
+					}
+					var re = end
+					for re > rs && (b[re - 1] == b' ' || b[re - 1] == b'\t' || b[re - 1] == b'\r') {
+						re -= 1
+					}
+					if re - rs >= 3 {
+						return true
+					}
+				}
+			}
+			i = end
+			continue
+		}
+		i += 1
+	}
+	false
+}
+
+/// Tokenizes SQL into zero-allocation byte-span tokens + `;` separators with accurate 1-based
+/// line numbers, ignoring comments, quoted strings, and PostgreSQL dollar-quoted bodies.
+fun TokenizeForRollingLint(b: Slice[U8]) -> List[SqlTokSpan] {
+	let n = b.Len()
+	let toks = List[SqlTokSpan].WithCapacity(32)
+	var line: I64 = 1
+	var i: I64 = 0
+	for i < n {
+		let c = b[i]
+		if c == b'\n' {
+			line += 1
+			i += 1
+			continue
+		}
+		if c == b' ' || c == b'\t' || c == b'\r' {
+			i += 1
+			continue
+		}
+		if c == b'-' && HasBytes(n, i + 1, 1) && b[i + 1] == b'-' {
+			i += 2
+			for i < n && b[i] != b'\n' {
+				i += 1
+			}
+			continue
+		}
+		if c == b'/' && HasBytes(n, i + 1, 1) && b[i + 1] == b'*' {
+			i += 2
+			var depth: I64 = 1
+			for i < n && depth > 0 {
+				if b[i] == b'\n' {
+					line += 1
+					i += 1
+				} else if b[i] == b'/' && HasBytes(n, i + 1, 1) && b[i + 1] == b'*' {
+					depth += 1
+					i += 2
+				} else if b[i] == b'*' && HasBytes(n, i + 1, 1) && b[i + 1] == b'/' {
+					depth -= 1
+					i += 2
+				} else {
+					i += 1
+				}
+			}
+			continue
+		}
+		if c == b'\'' {
+			i += 1
+			for i < n {
+				if b[i] == b'\n' {
+					line += 1
+				}
+				if b[i] == b'\\' && HasBytes(n, i + 1, 1) {
+					i += 2
+				} else if b[i] == b'\'' {
+					if HasBytes(n, i + 1, 1) && b[i + 1] == b'\'' {
+						i += 2
+					} else {
+						i += 1
+						break
+					}
+				} else {
+					i += 1
+				}
+			}
+			continue
+		}
+		if c == b'$' {
+			let tagEnd = ParseDollarTagEnd(b, n, i)
+			if tagEnd > i {
+				let tagStart = i
+				let tagLen = tagEnd - tagStart
+				i = tagEnd
+				for i < n {
+					if b[i] == b'\n' {
+						line += 1
+					}
+					if b[i] == b'$' && MatchesSliceAt(b, n, i, tagStart, tagLen) {
+						i += tagLen
+						break
+					}
+					i += 1
+				}
+				continue
+			}
+		}
+		if c == b'"' || c == b'`' {
+			let q = c
+			let tokLine = line
+			let start = i
+			i += 1
+			for i < n {
+				if b[i] == b'\n' {
+					line += 1
+				}
+				if b[i] == q {
+					if HasBytes(n, i + 1, 1) && b[i + 1] == q {
+						i += 2
+					} else {
+						i += 1
+						break
+					}
+				} else {
+					i += 1
+				}
+			}
+			toks.Push(SqlTokSpan{
+				start: start
+				end: i
+				line: tokLine
+				isSemi: false
+				isQuotedIdent: true
+			})
+			continue
+		}
+		if c == b';' {
+			toks.Push(SqlTokSpan{
+				start: i
+				end: i + 1
+				line: line
+				isSemi: true
+				isQuotedIdent: false
+			})
+			i += 1
+			continue
+		}
+		if IsIdentStartByte(c) {
+			let start = i
+			let tokLine = line
+			i += 1
+			for i < n && IsIdentContByte(b[i]) {
+				i += 1
+			}
+			toks.Push(SqlTokSpan{
+				start: start
+				end: i
+				line: tokLine
+				isSemi: false
+				isQuotedIdent: false
+			})
+			continue
+		}
+		i += 1
+	}
+	toks
+}
+
+fun LintStatementTokens(
+	b: Slice[U8],
+	version: I64,
+	dialect: SqlDialect,
+	toks: Slice[SqlTokSpan],
+	start: I64,
+	end: I64,
+	out: List[RollingWarning],
+) {
+	if end <= start {
+		return
+	}
+	let first = toks[start]
+	// 1) DROP TABLE
+	if TokEqUpper(b, first, "DROP") && start + 1 < end && TokEqUpper(b, toks[start + 1], "TABLE") {
+		out.Push(RollingWarning{
+			version: version
+			rule: "ROLL001"
+			severity: .Error
+			line: first.line
+			message: "DROP TABLE breaks older application instances during rolling deployment"
+			remediation: "Expand-and-Contract: stop referencing the table in release N, then drop in release N+1 with `-- migrate:allow-unsafe-rolling reason=...`"
+		})
+		return
+	}
+	// 2) RENAME TABLE (MySQL)
+	if TokEqUpper(b, first, "RENAME") && start + 1 < end && TokEqUpper(b, toks[start + 1], "TABLE") {
+		out.Push(RollingWarning{
+			version: version
+			rule: "ROLL003"
+			severity: .Error
+			line: first.line
+			message: "RENAME TABLE breaks queries issued by previous-version binaries"
+			remediation: "Create a view or dual-write to the new table in release N, migrate readers, then retire the old table in release N+1"
+		})
+		return
+	}
+	// 3) CREATE [UNIQUE] INDEX without CONCURRENTLY on PostgreSQL
+	if TokEqUpper(b, first, "CREATE") {
+		var idxPos = start + 1
+		if idxPos < end && TokEqUpper(b, toks[idxPos], "UNIQUE") {
+			idxPos += 1
+		}
+		if idxPos < end && TokEqUpper(b, toks[idxPos], "INDEX") {
+			let hasConcurrently = idxPos + 1 < end && TokEqUpper(b, toks[idxPos + 1], "CONCURRENTLY")
+			if !hasConcurrently && dialect == .Postgres {
+				out.Push(RollingWarning{
+					version: version
+					rule: "ROLL006"
+					severity: .Error
+					line: first.line
+					message: "PostgreSQL CREATE INDEX without CONCURRENTLY acquires a SHARE lock blocking table writes"
+					remediation: "Use `CREATE [UNIQUE] INDEX CONCURRENTLY ...` outside an explicit transaction block"
+				})
+			}
+		}
+		return
+	}
+	// 4) ALTER TABLE destructive or locking clauses
+	if TokEqUpper(b, first, "ALTER") && start + 1 < end && TokEqUpper(b, toks[start + 1], "TABLE") {
+		var k = start + 2
+		for k < end {
+			let tk = toks[k]
+			if TokEqUpper(b, tk, "DROP") && k + 1 < end {
+				let nxt = toks[k + 1]
+				if TokEqUpper(b, nxt, "COLUMN") ||
+						(!TokEqUpper(b, nxt, "CONSTRAINT") && !TokEqUpper(b, nxt, "INDEX") &&
+						!TokEqUpper(b, nxt, "PRIMARY") && !TokEqUpper(b, nxt, "FOREIGN")) {
+					out.Push(RollingWarning{
+						version: version
+						rule: "ROLL002"
+						severity: .Error
+						line: tk.line
+						message: "ALTER TABLE DROP COLUMN breaks SELECT/INSERT statements from older binaries"
+						remediation: "Expand-and-Contract: stop selecting/writing the column in release N, then drop in release N+1 with an audited waiver"
+					})
+				}
+			} else if TokEqUpper(b, tk, "RENAME") {
+				out.Push(RollingWarning{
+					version: version
+					rule: "ROLL003"
+					severity: .Error
+					line: tk.line
+					message: "ALTER TABLE RENAME COLUMN/TABLE breaks older binaries during rolling rollout"
+					remediation: "Add the new column, backfill + dual-write in release N, switch reads in N+1, and drop the old column in N+2"
+				})
+			} else if (TokEqUpper(b, tk, "ALTER") || TokEqUpper(b, tk, "MODIFY")) && k + 1 < end {
+				var isTypeChange = TokEqUpper(b, tk, "MODIFY")
+				var scan = k + 1
+				for scan < end {
+					let sw = toks[scan]
+					if TokEqUpper(b, sw, "TYPE") {
+						isTypeChange = true
+						break
+					}
+					if TokEqUpper(b, sw, "ADD") || TokEqUpper(b, sw, "DROP") || TokEqUpper(b, sw, "RENAME") {
+						break
+					}
+					scan += 1
+				}
+				if isTypeChange {
+					out.Push(RollingWarning{
+						version: version
+						rule: "ROLL004"
+						severity: .Error
+						line: tk.line
+						message: "ALTER/MODIFY COLUMN TYPE can rewrite the table under an ACCESS EXCLUSIVE lock and break older binary decoding"
+						remediation: "Add a shadow column with the new type, backfill in batches, switch reads/writes, then drop the old column"
+					})
+				}
+			} else if TokEqUpper(b, tk, "ADD") && k + 1 < end {
+				let nxt = toks[k + 1]
+				if !TokEqUpper(b, nxt, "CONSTRAINT") && !TokEqUpper(b, nxt, "INDEX") &&
+						!TokEqUpper(b, nxt, "UNIQUE") && !TokEqUpper(b, nxt, "PRIMARY") &&
+						!TokEqUpper(b, nxt, "FOREIGN") {
+					var hasNotNull = false
+					var hasDefault = false
+					var scan = k + 1
+					for scan < end {
+						let sw = toks[scan]
+						if TokEqUpper(b, sw, "ADD") || TokEqUpper(b, sw, "DROP") ||
+								TokEqUpper(b, sw, "ALTER") || TokEqUpper(b, sw, "RENAME") ||
+								TokEqUpper(b, sw, "MODIFY") {
+							break
+						}
+						if TokEqUpper(b, sw, "NOT") && scan + 1 < end && TokEqUpper(b, toks[scan + 1], "NULL") {
+							hasNotNull = true
+						}
+						if TokEqUpper(b, sw, "DEFAULT") {
+							hasDefault = true
+						}
+						scan += 1
+					}
+					if hasNotNull && !hasDefault {
+						out.Push(RollingWarning{
+							version: version
+							rule: "ROLL005"
+							severity: .Error
+							line: tk.line
+							message: "ADD COLUMN ... NOT NULL without DEFAULT breaks INSERT statements from older binaries"
+							remediation: "Add a DEFAULT value (or add nullable first, backfill existing rows, then enforce NOT NULL in release N+1)"
+						})
+					}
+				}
+			}
+			k += 1
+		}
+	}
+}
+
+/// Checks a single migration's `.up.sql` for zero-downtime rolling-deployment hazards.
+/// Honors audited waivers `-- migrate:allow-unsafe-rolling reason=<non-empty>`.
+pub fun CheckRollingSafety(m: Migration, dialect: SqlDialect) -> List[RollingWarning] {
+	let out = List[RollingWarning].New()
+	let b = m.upSql.Bytes()
+	if HasValidRollingWaiver(b) {
+		return out
+	}
+	let toks = TokenizeForRollingLint(b)
+	let sl = toks.AsSlice()
+	var stmtStart: I64 = 0
+	var i: I64 = 0
+	for i < sl.Len() {
+		if sl[i].isSemi {
+			LintStatementTokens(b, m.version, dialect, sl, stmtStart, i, out)
+			stmtStart = i + 1
+		}
+		i += 1
+	}
+	if stmtStart < sl.Len() {
+		LintStatementTokens(b, m.version, dialect, sl, stmtStart, sl.Len(), out)
+	}
+	out
+}
+
+/// Runs `CheckRollingSafety` across a full ordered migration list.
+pub fun CheckAllRollingSafety(migrations: Slice[Migration], dialect: SqlDialect) -> List[RollingWarning] {
+	let all = List[RollingWarning].New()
+	var i: I64 = 0
+	for i < migrations.Len() {
+		let ws = CheckRollingSafety(migrations[i], dialect)
+		var j: I64 = 0
+		for j < ws.Len() {
+			all.Push(ws[j])
+			j += 1
+		}
+		i += 1
+	}
+	all
+}

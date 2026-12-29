@@ -1,0 +1,98 @@
+//! Filesystem migration loader (`LoadFromDir`) isolated behind `BuildTarget.HAS_FS` so the
+//! `core.embed.Fs` core remains 100% portable to `wasm32-wasi` and `js-none`.
+@file:When(BuildTarget.HAS_FS)
+
+import std.fs
+
+fun CollectDirEntries(
+	rootDir: String,
+	relPrefix: String,
+	depth: I64,
+	limits: MigrateLimits,
+	out: List[MigrationFileEntry],
+) -> Unit ! MigrateError {
+	if depth > limits.maxDirDepth {
+		return .Err(NewError(.LimitExceeded, "migrate: directory depth exceeds maxDirDepth"))
+	}
+	let fullDir = if relPrefix == "" {
+		rootDir
+	} else {
+		"${rootDir}/${relPrefix}"
+	}
+	let names = match fs.ListEntries(fullDir) {
+		.Ok(list) => list
+		.Err(e) => return .Err(NewError(.IoError, "migrate: failed to list directory ${fullDir}: ${e.ToString()}"))
+	}
+	// Sort names deterministically
+	var a: I64 = 1
+	for a < names.Len() {
+		let key = names[a]
+		var b = a - 1
+		for b >= 0 && names[b] > key {
+			names[b + 1] = names[b]
+			b -= 1
+		}
+		names[b + 1] = key
+		a += 1
+	}
+
+	var i: I64 = 0
+	for i < names.Len() {
+		let name = names[i]
+		if name == "." || name == ".." {
+			i += 1
+			continue
+		}
+		let rel = if relPrefix == "" {
+			name
+		} else {
+			"${relPrefix}/${name}"
+		}
+		let fullPath = "${rootDir}/${rel}"
+		// Refuse symlinks via Lstat to prevent escaping the migration directory
+		let meta = match fs.Lstat(fullPath) {
+			.Ok(m) => m
+			.Err(e) => return .Err(NewError(.IoError, "migrate: lstat failed for ${fullPath}: ${e.ToString()}"))
+		}
+		if meta.isSymlink {
+			return .Err(NewError(.InvalidPath, "migrate: symlink forbidden inside migrations dir: ${rel}"))
+		}
+		if meta.isDir {
+			try CollectDirEntries(rootDir, rel, depth + 1, limits, out)
+		} else if name.EndsWith(".sql") {
+			if out.Len() >= limits.maxMigrations * 4 {
+				return .Err(NewError(.LimitExceeded, "migrate: too many files in migrations directory"))
+			}
+			if meta.size > limits.maxFileBytes {
+				return .Err(NewError(.LimitExceeded, "migrate: SQL file exceeds maxFileBytes: ${rel}"))
+			}
+			let raw = match fs.ReadBytes(fullPath) {
+				.Ok(bs) => bs
+				.Err(e) => return .Err(NewError(.IoError, "migrate: failed reading ${fullPath}: ${e.ToString()}"))
+			}
+			out.Push(MigrationFileEntry{ path: rel; content: String.FromBytes(raw.AsSlice()) })
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Loads all migrations from a filesystem directory using default security limits.
+pub fun LoadFromDir(dirPath: String, dialect: SqlDialect) -> List[Migration] ! MigrateError {
+	LoadFromDirWithLimits(dirPath, dialect, MigrateLimits.Default())
+}
+
+/// Loads all migrations from a filesystem directory with explicit `MigrateLimits`.
+pub fun LoadFromDirWithLimits(
+	dirPath: String,
+	dialect: SqlDialect,
+	limits: MigrateLimits,
+) -> List[Migration] ! MigrateError {
+	try limits.Validate()
+	if dirPath.Bytes().Len() == 0 || !fs.IsDir(dirPath) {
+		return .Err(NewError(.InvalidPath, "migrate: migrations directory does not exist: ${dirPath}"))
+	}
+	let entries = List[MigrationFileEntry].WithCapacity(16)
+	try CollectDirEntries(dirPath, "", 0, limits, entries)
+	LoadFromEntries(entries.AsSlice(), dialect, limits)
+}

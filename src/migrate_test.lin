@@ -1,0 +1,574 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.embed
+import std.strings
+import std.sync
+import std.testing
+import std.time
+
+@Embed("testdata/migrations/**/*.sql")
+const TEST_MIGRATIONS: embed.Fs
+
+fun IsMigErr[T](res: T ! MigrateError, expected: MigrateErrorKind) -> Bool {
+	match res {
+		.Ok(_) => false
+		.Err(e) => e.kind == expected
+	}
+}
+
+@Test
+fun TestEmbedFsRealSqlLoadAndDialectOverrides(t: ^testing.Test) {
+	// Verify compile-time @Embed("testdata/migrations/**/*.sql") packed real SQL files into .rodata
+	t.Assert(TEST_MIGRATIONS.Len() >= 8)
+
+	// Load for Postgres: gets common 0001, 0002 + postgres/0003 (CONCURRENTLY)
+	let pgMigs = match LoadFromEmbedFs(TEST_MIGRATIONS, .Postgres) {
+		.Ok(ms) => ms
+		.Err(e) => panic e.message
+	}
+	t.Equal(pgMigs.Len(), 3)
+	t.Equal(pgMigs[0].version, 1)
+	t.Equal(pgMigs[0].name, "create_users")
+	t.Assert(!pgMigs[0].isDialectOverride)
+	t.Equal(pgMigs[0].sha256.Bytes().Len(), 64)
+
+	t.Equal(pgMigs[1].version, 2)
+	t.Equal(pgMigs[1].name, "add_posts_and_fn")
+
+	t.Equal(pgMigs[2].version, 3)
+	t.Equal(pgMigs[2].name, "users_email_idx")
+	t.Assert(pgMigs[2].isDialectOverride)
+	t.Assert(match pgMigs[2].upSql.IndexOf("CONCURRENTLY") {
+		.Some(_) => true
+		.None => false
+	})
+
+	// Load for Sqlite: gets common 0001, 0002 + sqlite/0003 (no CONCURRENTLY)
+	let sqMigs = match LoadFromEmbedFs(TEST_MIGRATIONS, .Sqlite) {
+		.Ok(ms) => ms
+		.Err(e) => panic e.message
+	}
+	t.Equal(sqMigs.Len(), 3)
+	t.Assert(sqMigs[2].isDialectOverride)
+	t.Assert(match sqMigs[2].upSql.IndexOf("CONCURRENTLY") {
+		.Some(_) => false
+		.None => true
+	})
+	// Common migration checksum MUST be identical across dialects
+	t.Equal(pgMigs[0].sha256, sqMigs[0].sha256)
+	t.Equal(pgMigs[1].sha256, sqMigs[1].sha256)
+
+	// Checksum normalization: CRLF + UTF-8 BOM + trailing whitespace produce identical SHA-256 as LF
+	let lfSql = "CREATE TABLE t (id INT);\n"
+	let crlfBomSql = "﻿CREATE TABLE t (id INT);\r\n   \r\n"
+	t.Equal(ComputeMigrationSha256(lfSql), ComputeMigrationSha256(crlfBomSql))
+}
+
+@When(BuildTarget.HAS_FS)
+@Test
+fun TestLoadFromDirMatchesEmbedFsBitIdentical(t: ^testing.Test) {
+	let embMigs = match LoadFromEmbedFs(TEST_MIGRATIONS, .Postgres) {
+		.Ok(ms) => ms
+		.Err(e) => panic e.message
+	}
+	let dirMigs = match LoadFromDir("src/testdata/migrations", .Postgres) {
+		.Ok(ms) => ms
+		.Err(e) => panic e.message
+	}
+	t.Equal(dirMigs.Len(), embMigs.Len())
+	var i: I64 = 0
+	for i < embMigs.Len() {
+		t.Equal(dirMigs[i].version, embMigs[i].version)
+		t.Equal(dirMigs[i].name, embMigs[i].name)
+		t.Equal(dirMigs[i].sha256, embMigs[i].sha256)
+		i += 1
+	}
+	t.Assert(IsMigErr(LoadFromDir("nonexistent_dir_xyz", .Postgres), .InvalidPath))
+}
+
+@Test
+fun TestSqlStatementSplitterQuotesDollarQuotesAndDirectives(t: ^testing.Test) {
+	let limits = MigrateLimits.Default()
+	let migs = match LoadFromEmbedFs(TEST_MIGRATIONS, .Postgres) {
+		.Ok(ms) => ms
+		.Err(e) => panic e.message
+	}
+	// v1 has CREATE TABLE (with '; ' inside single quotes & comments) + INSERT -> exactly 2 statements
+	let s1 = match SplitSqlStatements(migs[0].upSql, limits) {
+		.Ok(list) => list
+		.Err(e) => panic e.message
+	}
+	t.Equal(s1.Len(), 2)
+	t.Assert(match s1[0].IndexOf("'hello; world; ''quoted'''") {
+		.Some(_) => true
+		.None => false
+	})
+
+	// v2 has CREATE TABLE + StatementBegin/End PL/pgSQL function with $fn$...$fn$ -> exactly 2 statements
+	let s2 = match SplitSqlStatements(migs[1].upSql, limits) {
+		.Ok(list) => list
+		.Err(e) => panic e.message
+	}
+	t.Equal(s2.Len(), 2)
+	t.Assert(match s2[1].IndexOf("$fn$ LANGUAGE plpgsql;") {
+		.Some(_) => true
+		.None => false
+	})
+
+	// Bare $$ dollar-quoting without StatementBegin MUST also stay intact
+	let dollarSql = "CREATE FUNCTION f() RETURNS INT AS $$ DECLARE x INT; BEGIN x := 1; RETURN x; END; $$ LANGUAGE plpgsql; SELECT 1;"
+	let sd = match SplitSqlStatements(dollarSql, limits) {
+		.Ok(list) => list
+		.Err(e) => panic e.message
+	}
+	t.Equal(sd.Len(), 2)
+	t.Equal(sd[1], "SELECT 1")
+
+	// Double-quoted identifier & MySQL backtick containing `;`
+	let qSql = #"CREATE TABLE "a;b" (`c;d` INT); /* outer /* nested ; */ ; */ SELECT 'x\';y';"#
+	let sq = match SplitSqlStatements(qSql, limits) {
+		.Ok(list) => list
+		.Err(e) => panic e.message
+	}
+	t.Equal(sq.Len(), 2)
+
+	// Unterminated constructs MUST return .SqlSyntax cleanly
+	t.Assert(IsMigErr(SplitSqlStatements("SELECT 'unterminated;", limits), .SqlSyntax))
+	t.Assert(IsMigErr(SplitSqlStatements("SELECT \"unterminated;", limits), .SqlSyntax))
+	t.Assert(IsMigErr(SplitSqlStatements("SELECT `unterminated;", limits), .SqlSyntax))
+	t.Assert(IsMigErr(SplitSqlStatements("SELECT $$unterminated;", limits), .SqlSyntax))
+	t.Assert(IsMigErr(SplitSqlStatements("/* unterminated comment", limits), .SqlSyntax))
+	t.Assert(IsMigErr(SplitSqlStatements("-- +migrate StatementBegin\nSELECT 1;", limits), .SqlSyntax))
+	t.Assert(IsMigErr(SplitSqlStatements("-- +migrate StatementEnd\nSELECT 1;", limits), .SqlSyntax))
+}
+
+@Test
+fun TestRunnerLifecycleChecksumTamperDirtyGuardAndForceClean(t: ^testing.Test) {
+	let migs = match LoadFromEmbedFs(TEST_MIGRATIONS, .Postgres) {
+		.Ok(ms) => ms
+		.Err(e) => panic e.message
+	}
+	var cfg = RunnerConfig.Default("pod-alpha-1")
+	cfg.enforceRollingSafety = true
+	let runner = match MigrationRunner.New(cfg, migs) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	var exec = MockExecutor.New(.Postgres)
+
+	// 1) DryRun shows all 3 pending migrations and 0 rolling warnings (0003 uses CONCURRENTLY!)
+	let plan = match runner.DryRun(exec) {
+		.Ok(p) => p
+		.Err(e) => panic e.message
+	}
+	t.Equal(plan.Len(), 3)
+	t.Equal(plan[0].warnings.Len(), 0)
+	t.Equal(plan[2].warnings.Len(), 0)
+	t.Equal(exec.executedSql.Len(), 0)
+
+	// 2) Stepwise MigrateUpSteps(1) applies only v1
+	let r1 = match runner.MigrateUpSteps(var exec, 1) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Equal(r1.appliedCount, 1)
+	t.Equal(r1.versions[0], 1)
+	t.Assert(!exec.lockHeld)
+
+	// 3) Status shows v1 Applied, v2/v3 Pending
+	let st1 = match runner.Status(exec) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	t.Equal(st1.Len(), 3)
+	t.Equal(st1[0].state, .Applied)
+	t.Equal(st1[1].state, .Pending)
+	t.Equal(st1[2].state, .Pending)
+
+	// 4) Fault injection during v2 leaves v2 DIRTY and locks out subsequent runs!
+	exec.failOnSubstr = "touch_post_body"
+	t.Assert(IsMigErr(runner.MigrateUp(var exec), .ExecutionFailed))
+	t.Assert(!exec.lockHeld) // defer MUST release lock even on failure!
+
+	// Next MigrateUp / VerifyChecksums / MigrateDown MUST refuse with DirtyDatabase!
+	exec.failOnSubstr = ""
+	t.Assert(IsMigErr(runner.VerifyChecksums(exec), .DirtyDatabase))
+	t.Assert(IsMigErr(runner.MigrateUp(var exec), .DirtyDatabase))
+	t.Assert(IsMigErr(runner.MigrateDown(var exec, 1), .DirtyDatabase))
+	let stDirty = match runner.Status(exec) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	t.Equal(stDirty[1].state, .Dirty)
+
+	// 5) ForceClean(2, false) removes failed dirty row; then MigrateUp completes v2 & v3!
+	_ = match runner.ForceClean(var exec, 2, false) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+	let rRest = match runner.MigrateUp(var exec) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Equal(rRest.appliedCount, 2)
+	t.Equal(rRest.versions[0], 2)
+	t.Equal(rRest.versions[1], 3)
+
+	// Idempotent re-run applies 0 migrations
+	let rIdem = match runner.MigrateUp(var exec) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Equal(rIdem.appliedCount, 0)
+
+	// 6) 1-byte SHA-256 tamper MUST be caught immediately by VerifyChecksums & MigrateUp!
+	let origSha = exec.applied[0].sha256
+	let sb = origSha.Bytes()
+	let flippedChar: U8 = if sb[0] == b'a' { b'b' } else { b'a' }
+	let forged = List[U8].WithCapacity(sb.Len())
+	forged.Push(flippedChar)
+	forged.AppendSlice(sb[1..sb.Len()])
+	let forgedStr = String.FromBytes(forged.AsSlice())
+	t.Assert(exec.TamperChecksum(1, forgedStr))
+	t.Assert(IsMigErr(runner.VerifyChecksums(exec), .ChecksumMismatch))
+	t.Assert(IsMigErr(runner.MigrateUp(var exec), .ChecksumMismatch))
+	let stDrift = match runner.Status(exec) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	t.Equal(stDrift[0].state, .ChecksumDrift)
+
+	// Restore checksum -> MigrateDown(2) rolls back v3 then v2 cleanly
+	t.Assert(exec.TamperChecksum(1, origSha))
+	let rDown = match runner.MigrateDown(var exec, 2) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Equal(rDown.rolledBackCount, 2)
+	t.Equal(rDown.versions[0], 3)
+	t.Equal(rDown.versions[1], 2)
+	t.Equal(exec.applied.Len(), 1)
+}
+
+@Test
+fun TestZeroDowntimeRollingSafetyLinterAndWaivers(t: ^testing.Test) {
+	let makeMig = (v: I64, sql: String) => Migration{
+		version: v
+		name: "lint_case"
+		upPath: "0001_lint_case.up.sql"
+		downPath: ""
+		upSql: sql
+		downSql: ""
+		sha256: ComputeMigrationSha256(sql)
+		isDialectOverride: false
+	}
+
+	// 1) ROLL001: DROP TABLE
+	let w1 = CheckRollingSafety(makeMig(1, "DROP TABLE legacy_orders;"), .Postgres)
+	t.Equal(w1.Len(), 1)
+	t.Equal(w1[0].rule, "ROLL001")
+	t.Equal(w1[0].severity, .Error)
+
+	// 2) ROLL002: ALTER TABLE DROP COLUMN
+	let w2 = CheckRollingSafety(makeMig(2, "ALTER TABLE users DROP COLUMN old_bio;"), .Postgres)
+	t.Equal(w2.Len(), 1)
+	t.Equal(w2[0].rule, "ROLL002")
+
+	// 3) ROLL003: RENAME COLUMN & MySQL RENAME TABLE
+	let w3a = CheckRollingSafety(makeMig(3, "ALTER TABLE users RENAME COLUMN bio TO profile_bio;"), .Postgres)
+	t.Equal(w3a.Len(), 1)
+	t.Equal(w3a[0].rule, "ROLL003")
+	let w3b = CheckRollingSafety(makeMig(4, "RENAME TABLE a TO b;"), .MySql)
+	t.Equal(w3b.Len(), 1)
+	t.Equal(w3b[0].rule, "ROLL003")
+
+	// 4) ROLL004: ALTER COLUMN TYPE & MySQL MODIFY COLUMN
+	let w4a = CheckRollingSafety(makeMig(5, "ALTER TABLE orders ALTER COLUMN amount TYPE NUMERIC(18,4);"), .Postgres)
+	t.Equal(w4a.Len(), 1)
+	t.Equal(w4a[0].rule, "ROLL004")
+	let w4b = CheckRollingSafety(makeMig(6, "ALTER TABLE orders MODIFY COLUMN amount BIGINT;"), .MySql)
+	t.Equal(w4b.Len(), 1)
+	t.Equal(w4b[0].rule, "ROLL004")
+
+	// 5) ROLL005: ADD COLUMN NOT NULL without DEFAULT -> Error; WITH DEFAULT -> Safe (0 warnings)!
+	let w5Bad = CheckRollingSafety(makeMig(7, "ALTER TABLE users ADD COLUMN tenant_id BIGINT NOT NULL;"), .Postgres)
+	t.Equal(w5Bad.Len(), 1)
+	t.Equal(w5Bad[0].rule, "ROLL005")
+	let w5Ok = CheckRollingSafety(
+		makeMig(8, "ALTER TABLE users ADD COLUMN tenant_id BIGINT NOT NULL DEFAULT 0;"),
+		.Postgres,
+	)
+	t.Equal(w5Ok.Len(), 0)
+
+	// 6) ROLL006: PG CREATE INDEX without CONCURRENTLY -> Error; WITH CONCURRENTLY -> Safe!
+	let w6Bad = CheckRollingSafety(makeMig(9, "CREATE UNIQUE INDEX idx_email ON users (email);"), .Postgres)
+	t.Equal(w6Bad.Len(), 1)
+	t.Equal(w6Bad[0].rule, "ROLL006")
+	let w6Ok = CheckRollingSafety(
+		makeMig(10, "CREATE UNIQUE INDEX CONCURRENTLY idx_email ON users (email);"),
+		.Postgres,
+	)
+	t.Equal(w6Ok.Len(), 0)
+
+	// 7) No false positives on string literals or dollar-quoted text
+	let wStr = CheckRollingSafety(
+		makeMig(11, "INSERT INTO audit (msg) VALUES ('DROP TABLE users; ALTER TABLE x DROP COLUMN y');"),
+		.Postgres,
+	)
+	t.Equal(wStr.Len(), 0)
+
+	// 8) Bare waiver without reason= MUST NOT silence warning; audited reason=... cleanly waives!
+	let wBareWaiver = CheckRollingSafety(makeMig(12, "-- migrate:allow-unsafe-rolling\nDROP TABLE old_tmp;"), .Postgres)
+	t.Equal(wBareWaiver.Len(), 1)
+	let wAudited = CheckRollingSafety(
+		makeMig(13, """
+			-- migrate:allow-unsafe-rolling reason=phase2-contract-JIRA-42
+			DROP TABLE old_tmp;
+			"""),
+		.Postgres,
+	)
+	t.Equal(wAudited.Len(), 0)
+
+	// 9) Runner with enforceRollingSafety=true blocks unsafe migration BEFORE executing SQL!
+	var cfg = RunnerConfig.Default("pod-safe")
+	cfg.enforceRollingSafety = true
+	let badList = List[Migration].WithCapacity(1)
+	badList.Push(makeMig(1, "DROP TABLE legacy_orders;"))
+	let rSafe = match MigrationRunner.New(cfg, badList) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	var ex = MockExecutor.New(.Postgres)
+	t.Assert(IsMigErr(rSafe.MigrateUp(var ex), .UnsafeRolling))
+	t.Equal(ex.applied.Len(), 0)
+}
+
+@Test
+fun TestLocksAndAdversarialPathAndBounds(t: ^testing.Test) {
+	// 1) Dialect lock SQL generators
+	let lcfg = LockConfig.Default("pod-1")
+	let pgLock = match BuildAcquireLockSql(.Postgres, lcfg, 1000) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	t.Equal(pgLock.Len(), 1)
+	t.Assert(match pgLock[0].IndexOf("pg_advisory_lock(") {
+		.Some(_) => true
+		.None => false
+	})
+	let pgUn = match BuildReleaseLockSql(.Postgres, lcfg) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	t.Assert(match pgUn.IndexOf("pg_advisory_unlock(") {
+		.Some(_) => true
+		.None => false
+	})
+
+	let myLock = match BuildAcquireLockSql(.MySql, lcfg, 1000) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	t.Assert(match myLock[0].IndexOf("GET_LOCK(") {
+		.Some(_) => true
+		.None => false
+	})
+	let myUn = match BuildReleaseLockSql(.MySql, lcfg) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	t.Assert(match myUn.IndexOf("RELEASE_LOCK(") {
+		.Some(_) => true
+		.None => false
+	})
+
+	let ldLock = match BuildAcquireLockSql(.LinDb, lcfg, 1000) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	t.Equal(ldLock.Len(), 3)
+	t.Assert(match ldLock[1].IndexOf("expires_at_ms <= 1000") {
+		.Some(_) => true
+		.None => false
+	})
+
+	// SQL injection attempts in table identifier MUST be rejected
+	t.Assert(IsMigErr(ValidateSqlIdentifier("t; DROP TABLE users;--"), .InvalidPath))
+	t.Assert(IsMigErr(ValidateSqlIdentifier("1bad_start"), .InvalidPath))
+	t.Assert(IsMigErr(ValidateSqlIdentifier(""), .InvalidPath))
+
+	// 2) Overflow-safe HasBytes
+	t.Assert(HasBytes(16, 0, 16))
+	t.Assert(!HasBytes(15, 0, 16))
+	t.Assert(!HasBytes(100, 9223372036854775800, 100))
+	t.Assert(!HasBytes(100, -1, 1))
+
+	// 3) Adversarial paths & filenames (traversal, dup version, orphan down, 0/1/7/8/14/15/16/17/20/40B garbage)
+	t.Assert(IsMigErr(ParseMigrationEntryPath("../0001_evil.up.sql", 512), .InvalidPath))
+	t.Assert(IsMigErr(ParseMigrationEntryPath("/etc/0001_evil.up.sql", 512), .InvalidPath))
+	t.Assert(IsMigErr(ParseMigrationEntryPath("a\\0001_evil.up.sql", 512), .InvalidPath))
+	t.Assert(IsMigErr(ParseMigrationEntryPath("0000_zero.up.sql", 512), .InvalidFilename))
+	t.Assert(IsMigErr(ParseMigrationEntryPath("abc_bad.up.sql", 512), .InvalidFilename))
+	t.Assert(IsMigErr(ParseMigrationEntryPath("0001_no_dir.sql", 512), .InvalidFilename))
+
+	let dupEntries: Array[MigrationFileEntry, 2] = [
+		MigrationFileEntry{ path: "0001_a.up.sql"; content: "SELECT 1;" },
+		MigrationFileEntry{ path: "0001_b.up.sql"; content: "SELECT 2;" },
+	]
+	t.Assert(IsMigErr(LoadFromEntries(dupEntries.AsSlice(), .Postgres, MigrateLimits.Default()), .DuplicateVersion))
+
+	let orphanDown: Array[MigrationFileEntry, 1] = [
+		MigrationFileEntry{ path: "0001_a.down.sql"; content: "DROP TABLE a;" },
+	]
+	t.Assert(IsMigErr(LoadFromEntries(orphanDown.AsSlice(), .Postgres, MigrateLimits.Default()), .MissingUpFile))
+
+	// Adversarial truncated/malformed buffer sizes (0/1/7/8/14/15/16/17/20/40B) into SplitSqlStatements & ParseMigrationEntryPath
+	let lens: Array[I64, 10] = [0, 1, 7, 8, 14, 15, 16, 17, 20, 40]
+	var li: I64 = 0
+	for li < 10 {
+		let n = lens[li]
+		let buf = List[U8].WithCapacity(n)
+		var j: I64 = 0
+		for j < n {
+			buf.Push(((j * 17 + 0x41) % 26 + 0x41) as U8)
+			j += 1
+		}
+		let s = String.FromBytes(buf.AsSlice())
+		_ = SplitSqlStatements(s, MigrateLimits.Default())
+		_ = ParseMigrationEntryPath(s, 512)
+		li += 1
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+struct SharedMockHandle {
+	mu: ^sync.RwLock[MockExecutor]
+	holdMs: I64
+}
+
+@When(BuildTarget.HAS_THREADS)
+def SharedMockHandle: MigrationExecutor {
+	pub fun Dialect(self) -> SqlDialect {
+		self.mu.WithRead((ex: ^MockExecutor) => ex.dialect)
+	}
+
+	pub fun Exec(var self, sql: String) -> Unit ! MigrateError {
+		if self.holdMs > 0 {
+			time.SleepMillis(self.holdMs)
+		}
+		self.mu.WithWrite[Unit ! MigrateError]((ex: ^MockExecutor) => {
+			var m = *ex
+			let r = m.Exec(sql)
+			*ex = m
+			r
+		})
+	}
+
+	pub fun QueryApplied(self) -> List[AppliedMigration] ! MigrateError {
+		self.mu.WithRead[List[AppliedMigration] ! MigrateError]((ex: ^MockExecutor) => ex.QueryApplied())
+	}
+
+	pub fun AcquireLock(var self, cfg: LockConfig, nowMs: I64) -> Bool ! MigrateError {
+		self.mu.WithWrite[Bool ! MigrateError]((ex: ^MockExecutor) => {
+			var m = *ex
+			let r = m.AcquireLock(cfg, nowMs)
+			*ex = m
+			r
+		})
+	}
+
+	pub fun ReleaseLock(var self, cfg: LockConfig) -> Unit ! MigrateError {
+		self.mu.WithWrite[Unit ! MigrateError]((ex: ^MockExecutor) => {
+			var m = *ex
+			let r = m.ReleaseLock(cfg)
+			*ex = m
+			r
+		})
+	}
+
+	pub fun Begin(var self) -> Unit ! MigrateError {
+		self.mu.WithWrite[Unit ! MigrateError]((ex: ^MockExecutor) => {
+			var m = *ex
+			let r = m.Begin()
+			*ex = m
+			r
+		})
+	}
+
+	pub fun Commit(var self) -> Unit ! MigrateError {
+		self.mu.WithWrite[Unit ! MigrateError]((ex: ^MockExecutor) => {
+			var m = *ex
+			let r = m.Commit()
+			*ex = m
+			r
+		})
+	}
+
+	pub fun Rollback(var self) -> Unit ! MigrateError {
+		self.mu.WithWrite[Unit ! MigrateError]((ex: ^MockExecutor) => {
+			var m = *ex
+			let r = m.Rollback()
+			*ex = m
+			r
+		})
+	}
+
+	pub fun NowMillis(self) -> I64 {
+		self.mu.WithRead((ex: ^MockExecutor) => ex.clockMs)
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentDualReplicaLockContentionUnderRace(t: ^testing.Test) {
+	let migs = match LoadFromEmbedFs(TEST_MIGRATIONS, .LinDb) {
+		.Ok(ms) => ms
+		.Err(e) => panic e.message
+	}
+	let shared = box sync.RwLock[MockExecutor].New(MockExecutor.New(.LinDb))
+
+	let cfgA = RunnerConfig.Default("replica-A")
+	let cfgB = RunnerConfig.Default("replica-B")
+	let runnerA = match MigrationRunner.New(cfgA, migs) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	let runnerB = match MigrationRunner.New(cfgB, migs) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+
+	// Launch two concurrent replicas racing to acquire the migration lock
+	let tA = spawn {
+		var hA = SharedMockHandle{ mu: shared; holdMs: 5 }
+		match runnerA.MigrateUp(var hA) {
+			.Ok(rep) => rep.appliedCount
+			.Err(e) => if e.kind == .LockTimeout { -1 } else { -2 }
+		}
+	}
+	let tB = spawn {
+		time.SleepMillis(2)
+		var hB = SharedMockHandle{ mu: shared; holdMs: 5 }
+		match runnerB.MigrateUp(var hB) {
+			.Ok(rep) => rep.appliedCount
+			.Err(e) => if e.kind == .LockTimeout { -1 } else { -2 }
+		}
+	}
+
+	let resA = tA.Join()
+	let resB = tB.Join()
+	// Neither replica may crash/corrupt; at least one wins all 2 common migrations (LinDb has 2)
+	// and the other either gets LockTimeout (-1) or sees 0 pending after winner releases lock!
+	t.Assert(resA != -2 && resB != -2)
+	let totalApplied = (if resA > 0 { resA } else { 0 }) + (if resB > 0 { resB } else { 0 })
+	t.Equal(totalApplied, 2)
+
+	// Verify final DB state is clean, unlocked, and passes VerifyChecksums
+	let hCheck = SharedMockHandle{ mu: shared; holdMs: 0 }
+	_ = match runnerA.VerifyChecksums(hCheck) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+	let stillLocked = shared.WithRead((ex: ^MockExecutor) => ex.lockHeld)
+	t.Assert(!stillLocked)
+}

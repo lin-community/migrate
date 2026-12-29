@@ -1,0 +1,482 @@
+//! Core types, structured errors, overflow-safe bounds helpers, and deterministic SHA-256
+//! checksum utilities for the pure-Lin `migrate` rolling database migration engine.
+
+import std.hash
+import std.strings
+
+/// Supported SQL database dialects for migration overrides, locking, and rolling-DDL checks.
+pub enum SqlDialect {
+	Postgres
+	MySql
+	LinDb
+	Sqlite
+}
+
+def SqlDialect: Eq, ToString {
+	pub fun Eq(self, other: SqlDialect) -> Bool {
+		match self {
+			.Postgres => match other {
+				.Postgres => true
+				_ => false
+			}
+			.MySql => match other {
+				.MySql => true
+				_ => false
+			}
+			.LinDb => match other {
+				.LinDb => true
+				_ => false
+			}
+			.Sqlite => match other {
+				.Sqlite => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Postgres => "postgres"
+			.MySql => "mysql"
+			.LinDb => "lindb"
+			.Sqlite => "sqlite"
+		}
+	}
+}
+
+def SqlDialect {
+	/// Parses a canonical dialect name (`postgres`, `mysql`, `lindb`, `sqlite`).
+	pub fun Parse(s: String) -> ?SqlDialect {
+		let lo = s.ToAsciiLower()
+		if lo == "postgres" || lo == "postgresql" || lo == "pg" {
+			return .Some(.Postgres)
+		}
+		if lo == "mysql" || lo == "mariadb" {
+			return .Some(.MySql)
+		}
+		if lo == "lindb" {
+			return .Some(.LinDb)
+		}
+		if lo == "sqlite" || lo == "sqlite3" {
+			return .Some(.Sqlite)
+		}
+		.None
+	}
+}
+
+/// Structured error categories for all `migrate` operations.
+pub enum MigrateErrorKind {
+	InvalidPath
+	InvalidFilename
+	DuplicateVersion
+	MissingUpFile
+	MissingDownFile
+	ChecksumMismatch
+	DirtyDatabase
+	LockTimeout
+	LockFailed
+	SqlSyntax
+	ExecutionFailed
+	UnsafeRolling
+	InvalidStep
+	NotFound
+	LimitExceeded
+	IoError
+}
+
+def MigrateErrorKind: Eq, ToString {
+	pub fun Eq(self, other: MigrateErrorKind) -> Bool {
+		match self {
+			.InvalidPath => match other {
+				.InvalidPath => true
+				_ => false
+			}
+			.InvalidFilename => match other {
+				.InvalidFilename => true
+				_ => false
+			}
+			.DuplicateVersion => match other {
+				.DuplicateVersion => true
+				_ => false
+			}
+			.MissingUpFile => match other {
+				.MissingUpFile => true
+				_ => false
+			}
+			.MissingDownFile => match other {
+				.MissingDownFile => true
+				_ => false
+			}
+			.ChecksumMismatch => match other {
+				.ChecksumMismatch => true
+				_ => false
+			}
+			.DirtyDatabase => match other {
+				.DirtyDatabase => true
+				_ => false
+			}
+			.LockTimeout => match other {
+				.LockTimeout => true
+				_ => false
+			}
+			.LockFailed => match other {
+				.LockFailed => true
+				_ => false
+			}
+			.SqlSyntax => match other {
+				.SqlSyntax => true
+				_ => false
+			}
+			.ExecutionFailed => match other {
+				.ExecutionFailed => true
+				_ => false
+			}
+			.UnsafeRolling => match other {
+				.UnsafeRolling => true
+				_ => false
+			}
+			.InvalidStep => match other {
+				.InvalidStep => true
+				_ => false
+			}
+			.NotFound => match other {
+				.NotFound => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.IoError => match other {
+				.IoError => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidPath => "invalid_path"
+			.InvalidFilename => "invalid_filename"
+			.DuplicateVersion => "duplicate_version"
+			.MissingUpFile => "missing_up_file"
+			.MissingDownFile => "missing_down_file"
+			.ChecksumMismatch => "checksum_mismatch"
+			.DirtyDatabase => "dirty_database"
+			.LockTimeout => "lock_timeout"
+			.LockFailed => "lock_failed"
+			.SqlSyntax => "sql_syntax"
+			.ExecutionFailed => "execution_failed"
+			.UnsafeRolling => "unsafe_rolling"
+			.InvalidStep => "invalid_step"
+			.NotFound => "not_found"
+			.LimitExceeded => "limit_exceeded"
+			.IoError => "io_error"
+		}
+	}
+}
+
+/// Structured migration error with category, optional version, and diagnostic message.
+pub struct MigrateError {
+	pub kind: MigrateErrorKind
+	pub version: I64
+	pub message: String
+}
+
+def MigrateError: ToString {
+	pub fun ToString(self) -> String {
+		self.message
+	}
+}
+
+/// Constructs a `MigrateError` with no associated migration version (`version = 0`).
+pub fun NewError(kind: MigrateErrorKind, message: String) -> MigrateError {
+	MigrateError{ kind: kind; version: 0; message: message }
+}
+
+/// Constructs a `MigrateError` tied to a specific migration `version`.
+pub fun NewVersionError(kind: MigrateErrorKind, version: I64, message: String) -> MigrateError {
+	MigrateError{ kind: kind; version: version; message: message }
+}
+
+/// Security and memory budgets enforced during migration discovery and SQL splitting.
+pub struct MigrateLimits {
+	pub maxMigrations: I64
+	pub maxFileBytes: I64
+	pub maxStatementsPerFile: I64
+	pub maxPathBytes: I64
+	pub maxDirDepth: I64
+}
+
+def MigrateLimits {
+	pub fun Default() -> MigrateLimits {
+		MigrateLimits{
+			maxMigrations: 4096
+			maxFileBytes: 4 * 1024 * 1024
+			maxStatementsPerFile: 2048
+			maxPathBytes: 512
+			maxDirDepth: 8
+		}
+	}
+
+	pub fun Validate(self) -> Unit ! MigrateError {
+		if self.maxMigrations <= 0 || self.maxFileBytes <= 0 ||
+				self.maxStatementsPerFile <= 0 || self.maxPathBytes <= 0 || self.maxDirDepth <= 0 {
+			return .Err(NewError(.LimitExceeded, "migrate: all MigrateLimits fields must be > 0"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Direction of a migration file or dry-run step.
+pub enum MigrationDirection {
+	Up
+	Down
+}
+
+def MigrationDirection: Eq, ToString {
+	pub fun Eq(self, other: MigrationDirection) -> Bool {
+		match self {
+			.Up => match other {
+				.Up => true
+				_ => false
+			}
+			.Down => match other {
+				.Down => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Up => "up"
+			.Down => "down"
+		}
+	}
+}
+
+/// Loaded, validated migration pair (`NNNN_slug.up.sql` + optional `.down.sql`).
+pub struct Migration {
+	pub version: I64
+	pub name: String
+	pub upPath: String
+	pub downPath: String
+	pub upSql: String
+	pub downSql: String
+	pub sha256: String
+	pub isDialectOverride: Bool
+}
+
+/// Raw entry fed to the pure in-memory loader (used by both `core.embed.Fs` and `std.fs`).
+pub struct MigrationFileEntry {
+	pub path: String
+	pub content: String
+}
+
+/// Row stored in the `_rail_migrations` state table.
+pub struct AppliedMigration {
+	pub version: I64
+	pub name: String
+	pub sha256: String
+	pub appliedAtMs: I64
+	pub durationMs: I64
+	pub dirty: Bool
+}
+
+/// Per-migration status computed by `Runner.Status()`.
+pub enum MigrationState {
+	Pending
+	Applied
+	Dirty
+	ChecksumDrift
+	MissingFromSource
+}
+
+def MigrationState: Eq, ToString {
+	pub fun Eq(self, other: MigrationState) -> Bool {
+		match self {
+			.Pending => match other {
+				.Pending => true
+				_ => false
+			}
+			.Applied => match other {
+				.Applied => true
+				_ => false
+			}
+			.Dirty => match other {
+				.Dirty => true
+				_ => false
+			}
+			.ChecksumDrift => match other {
+				.ChecksumDrift => true
+				_ => false
+			}
+			.MissingFromSource => match other {
+				.MissingFromSource => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Pending => "pending"
+			.Applied => "applied"
+			.Dirty => "dirty"
+			.ChecksumDrift => "checksum_drift"
+			.MissingFromSource => "missing_from_source"
+		}
+	}
+}
+
+/// Status entry returned by `Runner.Status()`.
+pub struct MigrationStatusItem {
+	pub version: I64
+	pub name: String
+	pub state: MigrationState
+	pub appliedAtMs: I64
+	pub durationMs: I64
+	pub expectedSha256: String
+	pub actualSha256: String
+}
+
+/// Summary report returned by `MigrateUp`, `MigrateUpSteps`, and `MigrateDown`.
+pub struct MigrateReport {
+	pub appliedCount: I64
+	pub rolledBackCount: I64
+	pub versions: List[I64]
+	pub totalDurationMs: I64
+}
+
+/// Severity level for zero-downtime rolling-deployment DDL linter findings.
+pub enum RollingSeverity {
+	Warn
+	Error
+}
+
+def RollingSeverity: Eq, ToString {
+	pub fun Eq(self, other: RollingSeverity) -> Bool {
+		match self {
+			.Warn => match other {
+				.Warn => true
+				_ => false
+			}
+			.Error => match other {
+				.Error => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Warn => "warn"
+			.Error => "error"
+		}
+	}
+}
+
+/// Structured zero-downtime rolling-deployment DDL finding.
+pub struct RollingWarning {
+	pub version: I64
+	pub rule: String
+	pub severity: RollingSeverity
+	pub line: I64
+	pub message: String
+	pub remediation: String
+}
+
+/// Planned step returned by `Runner.DryRun()`.
+pub struct DryRunStep {
+	pub version: I64
+	pub name: String
+	pub direction: MigrationDirection
+	pub statements: List[String]
+	pub warnings: List[RollingWarning]
+}
+
+/// Overflow-safe subtraction bounds check (`totalLen - off >= need`).
+@Inline
+pub fun HasBytes(totalLen: I64, off: I64, need: I64) -> Bool {
+	if off < 0 || need < 0 || totalLen < off {
+		return false
+	}
+	totalLen - off >= need
+}
+
+/// Constant-time ASCII string equality check (no early-exit timing oracle on checksums).
+pub fun ConstantTimeStrEq(a: String, b: String) -> Bool {
+	let ab = a.Bytes()
+	let bb = b.Bytes()
+	if ab.Len() != bb.Len() {
+		return false
+	}
+	var diff: U8 = 0u8
+	var i: I64 = 0
+	for i < ab.Len() {
+		diff = diff | (ab[i] ^ bb[i])
+		i += 1
+	}
+	diff == 0u8
+}
+
+/// Normalizes SQL text for deterministic cross-platform SHA-256 checksumming:
+/// converts CRLF (`\r\n`) and CR (`\r`) to LF (`\n`), and strips trailing whitespace/newlines.
+pub fun NormalizeSqlForChecksum(sql: String) -> String {
+	let b = sql.Bytes()
+	let n = b.Len()
+	// Strip UTF-8 BOM if present
+	var start: I64 = 0
+	if HasBytes(n, 0, 3) && b[0] == 0xEFu8 && b[1] == 0xBBu8 && b[2] == 0xBFu8 {
+		start = 3
+	}
+	var end = n
+	for end > start {
+		let c = b[end - 1]
+		if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+			end -= 1
+		} else {
+			break
+		}
+	}
+	// Fast path: check whether any '\r' exists in [start..end)
+	var hasCr = false
+	var scan = start
+	for scan < end {
+		if b[scan] == b'\r' {
+			hasCr = true
+			break
+		}
+		scan += 1
+	}
+	if !hasCr {
+		if start == 0 && end == n {
+			return sql
+		}
+		return String.FromBytes(b[start..end])
+	}
+	let sb = StringBuilder.WithCapacity(end - start)
+	var i = start
+	for i < end {
+		let c = b[i]
+		if c == b'\r' {
+			sb.AppendByte(b'\n')
+			if HasBytes(end, i + 1, 1) && b[i + 1] == b'\n' {
+				i += 2
+			} else {
+				i += 1
+			}
+		} else {
+			sb.AppendByte(c)
+			i += 1
+		}
+	}
+	sb.Build()
+}
+
+/// Computes the canonical 64-character lowercase SHA-256 hex digest of a migration SQL script.
+pub fun ComputeMigrationSha256(sql: String) -> String {
+	let norm = NormalizeSqlForChecksum(sql)
+	hash.Sha256Hex(norm.Bytes())
+}

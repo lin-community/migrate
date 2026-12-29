@@ -1,0 +1,86 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.embed
+import std.testing
+
+@Embed("testdata/migrations/**/*.sql")
+const BENCH_MIGRATIONS: embed.Fs
+
+@Bench
+fun BenchLoadEmbedFsMigrations(b: ^testing.Bench) {
+	b.SetBytes(650)
+	b.Iter { =>
+		let migs = match LoadFromEmbedFs(BENCH_MIGRATIONS, .Postgres) {
+			.Ok(m) => m
+			.Err(e) => panic e.message
+		}
+		b.Keep(migs.Len())
+	}
+}
+
+@Bench
+fun BenchSplitSqlStatements(b: ^testing.Bench) {
+	let sql = """
+		-- Migration benchmark script with comments; and quotes;
+		CREATE TABLE users (id BIGINT PRIMARY KEY, email VARCHAR(255) NOT NULL, bio TEXT DEFAULT 'a;b;''c''');
+		CREATE TABLE orders (id BIGINT PRIMARY KEY, user_id BIGINT NOT NULL, total BIGINT NOT NULL DEFAULT 0);
+		/* block ; comment */
+		CREATE FUNCTION calc_tax(x INT) RETURNS INT AS $$ BEGIN RETURN x * 2; END; $$ LANGUAGE plpgsql;
+		INSERT INTO users (id, email) VALUES (1, 'a@b.com');
+		"""
+	let limits = MigrateLimits.Default()
+	b.SetBytes(sql.Bytes().Len())
+	b.Iter { =>
+		let stmts = match SplitSqlStatements(sql, limits) {
+			.Ok(s) => s
+			.Err(e) => panic e.message
+		}
+		b.Keep(stmts.Len())
+	}
+}
+
+@Bench
+fun BenchCheckRollingSafety(b: ^testing.Bench) {
+	let sql = """
+		CREATE TABLE invoices (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, amount BIGINT NOT NULL DEFAULT 0);
+		ALTER TABLE invoices ADD COLUMN currency VARCHAR(8) NOT NULL DEFAULT 'USD';
+		CREATE UNIQUE INDEX CONCURRENTLY idx_invoices_org ON invoices (org_id, id);
+		ALTER TABLE invoices DROP COLUMN legacy_tag;
+		"""
+	let m = Migration{
+		version: 42
+		name: "bench_rolling"
+		upPath: "0042_bench_rolling.up.sql"
+		downPath: ""
+		upSql: sql
+		downSql: ""
+		sha256: ComputeMigrationSha256(sql)
+		isDialectOverride: false
+	}
+	b.SetBytes(sql.Bytes().Len())
+	b.Iter { =>
+		let ws = CheckRollingSafety(m, .Postgres)
+		b.Keep(ws.Len())
+	}
+}
+
+@Bench
+fun BenchMigrateUpMock(b: ^testing.Bench) {
+	let migs = match LoadFromEmbedFs(BENCH_MIGRATIONS, .Postgres) {
+		.Ok(m) => m
+		.Err(e) => panic e.message
+	}
+	let runner = match MigrationRunner.New(RunnerConfig.Default("bench-pod"), migs) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	b.SetBytes(650)
+	b.Iter { =>
+		var ex = MockExecutor.New(.Postgres)
+		let rep = match runner.MigrateUp(var ex) {
+			.Ok(r) => r
+			.Err(e) => panic e.message
+		}
+		b.Keep(rep.appliedCount)
+	}
+}

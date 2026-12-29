@@ -1,0 +1,145 @@
+//! Multi-replica distributed migration lock configuration and dialect-native SQL generators
+//! (`pg_advisory_lock`, MySQL `GET_LOCK`, and atomic TTL lease table for `LinDb` / `Sqlite`).
+
+import std.strings
+
+/// Configuration for distributed migration concurrency locking across replicas.
+pub struct LockConfig {
+	pub lockName: String
+	pub lockId: I64
+	pub timeoutMs: I64
+	pub leaseTtlMs: I64
+	pub ownerId: String
+	pub lockTable: String
+}
+
+/// Deterministic 64-bit FNV-1a hash folded to a positive signed 63-bit PostgreSQL advisory lock key.
+pub fun ComputeAdvisoryLockId(name: String) -> I64 {
+	var h: U64 = 14695981039346656037u64
+	let b = name.Bytes()
+	var i: I64 = 0
+	for i < b.Len() {
+		h = (h ^ (b[i] as U64)) * 1099511628211u64
+		i += 1
+	}
+	// Mask sign bit so Postgres bigint advisory key is always non-negative
+	(h & 0x7FFFFFFFFFFFFFFFu64) as I64
+}
+
+/// Validates a SQL identifier (`^[A-Za-z_][A-Za-z0-9_]{0,63}$`) to prevent SQL injection
+/// in table names (`_rail_migrations`, `_rail_migration_lock`).
+pub fun ValidateSqlIdentifier(ident: String) -> Unit ! MigrateError {
+	let b = ident.Bytes()
+	if b.Len() == 0 || b.Len() > 64 {
+		return .Err(NewError(.InvalidPath, "migrate: SQL identifier length must be 1..64"))
+	}
+	let c0 = b[0]
+	let startOk = (c0 >= b'a' && c0 <= b'z') || (c0 >= b'A' && c0 <= b'Z') || c0 == b'_'
+	if !startOk {
+		return .Err(NewError(.InvalidPath, "migrate: SQL identifier must start with ASCII letter or '_'"))
+	}
+	var i: I64 = 1
+	for i < b.Len() {
+		let c = b[i]
+		let ok = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_'
+		if !ok {
+			return .Err(NewError(.InvalidPath, "migrate: illegal character in SQL identifier"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Safely escapes single quotes and rejects NUL/control bytes for SQL string literals.
+pub fun EscapeSqlLiteral(s: String) -> String ! MigrateError {
+	let b = s.Bytes()
+	let sb = StringBuilder.WithCapacity(b.Len() + 8)
+	var i: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		if c == 0u8 {
+			return .Err(NewError(.SqlSyntax, "migrate: NUL byte forbidden in SQL string literal"))
+		}
+		if c == b'\'' {
+			sb.Append("''")
+		} else {
+			sb.AppendByte(c)
+		}
+		i += 1
+	}
+	.Ok(sb.Build())
+}
+
+def LockConfig {
+	pub fun Default(ownerId: String) -> LockConfig {
+		let name = "rail_migrations_lock"
+		LockConfig{
+			lockName: name
+			lockId: ComputeAdvisoryLockId(name)
+			timeoutMs: 30000
+			leaseTtlMs: 300000
+			ownerId: ownerId
+			lockTable: "_rail_migration_lock"
+		}
+	}
+
+	pub fun Validate(self) -> Unit ! MigrateError {
+		try ValidateSqlIdentifier(self.lockTable)
+		if self.lockName.Bytes().Len() == 0 || self.lockName.Bytes().Len() > 64 {
+			return .Err(NewError(.LockFailed, "migrate: lockName must be 1..64 bytes"))
+		}
+		if self.ownerId.Bytes().Len() == 0 || self.ownerId.Bytes().Len() > 128 {
+			return .Err(NewError(.LockFailed, "migrate: ownerId must be 1..128 bytes"))
+		}
+		if self.timeoutMs < 0 || self.leaseTtlMs <= 0 {
+			return .Err(NewError(.LockFailed, "migrate: invalid lock timeout or leaseTtlMs"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Generates the DDL for creating the lease lock table on `LinDb` / `Sqlite`.
+pub fun BuildLeaseLockTableDdl(lockTable: String) -> String ! MigrateError {
+	try ValidateSqlIdentifier(lockTable)
+	.Ok("CREATE TABLE IF NOT EXISTS ${lockTable} (lock_name VARCHAR(64) PRIMARY KEY, owner_id VARCHAR(128) NOT NULL, acquired_at_ms BIGINT NOT NULL, expires_at_ms BIGINT NOT NULL)")
+}
+
+/// Generates the dialect-native SQL statement(s) to acquire the distributed migration lock.
+pub fun BuildAcquireLockSql(dialect: SqlDialect, cfg: LockConfig, nowMs: I64) -> List[String] ! MigrateError {
+	try cfg.Validate()
+	let safeName = try EscapeSqlLiteral(cfg.lockName)
+	let safeOwner = try EscapeSqlLiteral(cfg.ownerId)
+	let out = List[String].WithCapacity(3)
+	match dialect {
+		.Postgres => {
+			out.Push("SELECT pg_advisory_lock(${cfg.lockId})")
+		}
+		.MySql => {
+			let timeoutSec = if cfg.timeoutMs <= 0 {
+				0
+			} else {
+				(cfg.timeoutMs + 999) / 1000
+			}
+			out.Push("SELECT GET_LOCK('${safeName}', ${timeoutSec})")
+		}
+		.LinDb | .Sqlite => {
+			let expMs = nowMs + cfg.leaseTtlMs
+			out.Push(try BuildLeaseLockTableDdl(cfg.lockTable))
+			out.Push("DELETE FROM ${cfg.lockTable} WHERE lock_name = '${safeName}' AND expires_at_ms <= ${nowMs}")
+			out.Push("INSERT INTO ${cfg.lockTable} (lock_name, owner_id, acquired_at_ms, expires_at_ms) VALUES ('${safeName}', '${safeOwner}', ${nowMs}, ${expMs})")
+		}
+	}
+	.Ok(out)
+}
+
+/// Generates the dialect-native SQL statement to release the distributed migration lock.
+pub fun BuildReleaseLockSql(dialect: SqlDialect, cfg: LockConfig) -> String ! MigrateError {
+	try cfg.Validate()
+	let safeName = try EscapeSqlLiteral(cfg.lockName)
+	let safeOwner = try EscapeSqlLiteral(cfg.ownerId)
+	match dialect {
+		.Postgres => .Ok("SELECT pg_advisory_unlock(${cfg.lockId})")
+		.MySql => .Ok("SELECT RELEASE_LOCK('${safeName}')")
+		.LinDb | .Sqlite => .Ok("DELETE FROM ${cfg.lockTable} WHERE lock_name = '${safeName}' AND owner_id = '${safeOwner}'")
+	}
+}
