@@ -1,7 +1,7 @@
 [package]
 name = "migrate"
 version = "0.1.0"
-lin = ">=0.22.0"
+lin = ">=0.21.3"
 entry = "src"
 description = "Zero-dependency pure-Lin database rolling migration engine with native @Embed core.embed.Fs support, SHA-256 immutable checksums, advisory locking, dirty-state protection, and zero-downtime DDL rolling-safety linting."
 description_zh = "零外部依赖纯 Lin 数据库滚动迁移引擎，原生支持 @Embed core.embed.Fs、SHA-256 不可变校验和、多副本分布式迁移锁、脏状态自锁保护与零停机滚动发布 DDL 静态安检。"
