@@ -1,0 +1,175 @@
+//! Pure-Lin DIP `MigrationExecutor` trait, `RunnerConfig`, and state table
+//! `_rail_migrations` SQL builders and lookup helpers.
+
+import std.strings
+
+/// Pure-Lin Dependency Inversion (DIP) database execution contract.
+/// Implement this trait to plug `lindb`, `postgres`, `mysql`, `sqlite`, or `db.Database`
+/// directly into `MigrationRunner` with zero external dependencies in `migrate`.
+pub trait MigrationExecutor {
+	fun Dialect(self) -> SqlDialect
+	fun Exec(var self, sql: String) -> Unit ! MigrateError
+	fun QueryApplied(self) -> List[AppliedMigration] ! MigrateError
+	fun AcquireLock(var self, cfg: LockConfig, nowMs: I64) -> Bool ! MigrateError
+	fun ReleaseLock(var self, cfg: LockConfig) -> Unit ! MigrateError
+	fun Begin(var self) -> Unit ! MigrateError
+	fun Commit(var self) -> Unit ! MigrateError
+	fun Rollback(var self) -> Unit ! MigrateError
+	fun NowMillis(self) -> I64
+}
+
+/// Configuration for `MigrationRunner`.
+pub struct RunnerConfig {
+	pub tableName: String
+	pub lock: LockConfig
+	pub enforceRollingSafety: Bool
+	pub limits: MigrateLimits
+}
+
+def RunnerConfig {
+	pub fun Default(ownerId: String) -> RunnerConfig {
+		RunnerConfig{
+			tableName: "_rail_migrations"
+			lock: LockConfig.Default(ownerId)
+			enforceRollingSafety: false
+			limits: MigrateLimits.Default()
+		}
+	}
+
+	pub fun Validate(self) -> Unit ! MigrateError {
+		try ValidateSqlIdentifier(self.tableName)
+		try self.lock.Validate()
+		try self.limits.Validate()
+		.Ok(.())
+	}
+}
+
+/// Generates dialect-compatible DDL for the `_rail_migrations` tracking table.
+pub fun BuildSchemaTableDdl(dialect: SqlDialect, tableName: String) -> String ! MigrateError {
+	try ValidateSqlIdentifier(tableName)
+	let sb = StringBuilder.WithCapacity(tableName.Len() + 192)
+	sb.Append("CREATE TABLE IF NOT EXISTS ")
+	sb.Append(tableName)
+	match dialect {
+		.Postgres | .LinDb => sb.Append(" (version BIGINT PRIMARY KEY, name VARCHAR(128) NOT NULL, sha256 CHAR(64) NOT NULL, applied_at_ms BIGINT NOT NULL, duration_ms BIGINT NOT NULL, dirty BOOLEAN NOT NULL DEFAULT FALSE)")
+		.MySql => sb.Append(" (version BIGINT PRIMARY KEY, name VARCHAR(128) NOT NULL, sha256 CHAR(64) NOT NULL, applied_at_ms BIGINT NOT NULL, duration_ms BIGINT NOT NULL, dirty TINYINT(1) NOT NULL DEFAULT 0)")
+		.Sqlite => sb.Append(" (version INTEGER PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL, applied_at_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL, dirty INTEGER NOT NULL DEFAULT 0)")
+	}
+	.Ok(sb.Build())
+}
+
+/// Generates SQL inserting a migration row initially marked `dirty = true`.
+pub fun BuildInsertDirtyRowSql(tableName: String, m: Migration, nowMs: I64) -> String ! MigrateError {
+	try ValidateSqlIdentifier(tableName)
+	let safeName = try EscapeSqlLiteral(m.name)
+	let safeSha = try EscapeSqlLiteral(m.sha256)
+	let sb = StringBuilder.WithCapacity(tableName.Len() + safeName.Len() + safeSha.Len() + 128)
+	sb.Append("INSERT INTO ")
+	sb.Append(tableName)
+	sb.Append(" (version, name, sha256, applied_at_ms, duration_ms, dirty) VALUES (")
+	sb.AppendI64(m.version)
+	sb.Append(", '")
+	sb.Append(safeName)
+	sb.Append("', '")
+	sb.Append(safeSha)
+	sb.Append("', ")
+	sb.AppendI64(nowMs)
+	sb.Append(", 0, 1)")
+	.Ok(sb.Build())
+}
+
+/// Generates SQL marking an applied migration row clean (`dirty = false`) with elapsed `durationMs`.
+pub fun BuildMarkCleanRowSql(tableName: String, version: I64, durationMs: I64) -> String ! MigrateError {
+	try ValidateSqlIdentifier(tableName)
+	let sb = StringBuilder.WithCapacity(tableName.Len() + 72)
+	sb.Append("UPDATE ")
+	sb.Append(tableName)
+	sb.Append(" SET dirty = 0, duration_ms = ")
+	sb.AppendI64(durationMs)
+	sb.Append(" WHERE version = ")
+	sb.AppendI64(version)
+	.Ok(sb.Build())
+}
+
+/// Generates SQL deleting a rolled-back or manually cleaned migration row.
+pub fun BuildDeleteRowSql(tableName: String, version: I64) -> String ! MigrateError {
+	try ValidateSqlIdentifier(tableName)
+	let sb = StringBuilder.WithCapacity(tableName.Len() + 48)
+	sb.Append("DELETE FROM ")
+	sb.Append(tableName)
+	sb.Append(" WHERE version = ")
+	sb.AppendI64(version)
+	.Ok(sb.Build())
+}
+
+/// Zero-allocation case-insensitive ASCII check for `CONCURRENTLY` in any statement.
+@NoGC
+fun StatementsContainConcurrently(stmts: Slice[String]) -> Bool {
+	let pat = "CONCURRENTLY".Bytes()
+	let pl = pat.Len()
+	var i: I64 = 0
+	for i < stmts.Len() {
+		let b = stmts[i].Bytes()
+		let n = b.Len()
+		if n >= pl {
+			let last = n - pl
+			var p: I64 = 0
+			for p <= last {
+				var c0 = b[p]
+				if c0 >= b'a' && c0 <= b'z' {
+					c0 = c0 - 32u8
+				}
+				if c0 == b'C' {
+					var ok = true
+					var k: I64 = 1
+					for k < pl {
+						var ck = b[p + k]
+						if ck >= b'a' && ck <= b'z' {
+							ck = ck - 32u8
+						}
+						if ck != pat[k] {
+							ok = false
+							break
+						}
+						k += 1
+					}
+					if ok {
+						return true
+					}
+				}
+				p += 1
+			}
+		}
+		i += 1
+	}
+	false
+}
+
+fun FindAppliedByVersion(applied: Slice[AppliedMigration], version: I64) -> I64 {
+	var i: I64 = 0
+	for i < applied.Len() {
+		if applied[i].version == version {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun FindMigrationByVersion(migs: Slice[Migration], version: I64) -> I64 {
+	var lo: I64 = 0
+	var hi: I64 = migs.Len()
+	for lo < hi {
+		let mid = lo + (hi - lo) / 2
+		let mv = migs[mid].version
+		if mv == version {
+			return mid
+		}
+		if mv < version {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	-1
+}

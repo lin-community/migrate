@@ -1,0 +1,300 @@
+//! In-memory reference and fault-injectable `MockExecutor` implementing `MigrationExecutor`.
+
+/// Full-featured in-memory `MigrationExecutor` supporting transactions, lock leases,
+/// checksum tamper simulation, and statement failure injection for deterministic testing.
+pub struct MockExecutor {
+	pub dialect: SqlDialect
+	pub tableName: String
+	pub applied: List[AppliedMigration]
+	pub txSnapshot: List[AppliedMigration]
+	pub inTx: Bool
+	pub executedSql: List[String]
+	pub lockHeld: Bool
+	pub lockOwner: String
+	pub lockExpiresAtMs: I64
+	pub clockMs: I64
+	pub failOnSubstr: String
+}
+
+def MockExecutor {
+	pub fun New(dialect: SqlDialect) -> MockExecutor {
+		MockExecutor{
+			dialect: dialect
+			tableName: "_rail_migrations"
+			applied: List[AppliedMigration].New()
+			txSnapshot: List[AppliedMigration].New()
+			inTx: false
+			executedSql: List[String].New()
+			lockHeld: false
+			lockOwner: ""
+			lockExpiresAtMs: 0
+			clockMs: 1700000000000
+			failOnSubstr: ""
+		}
+	}
+
+	/// Simulates out-of-band database tampering of a stored SHA-256 checksum.
+	pub fun TamperChecksum(var self, version: I64, forgedSha: String) -> Bool {
+		var i: I64 = 0
+		for i < self.applied.Len() {
+			if self.applied[i].version == version {
+				var row = self.applied[i]
+				row.sha256 = forgedSha
+				self.applied[i] = row
+				return true
+			}
+			i += 1
+		}
+		false
+	}
+
+	fun ApplyInternalStateMutation(var self, sql: String) -> Bool {
+		let sb = sql.Bytes()
+		let n = sb.Len()
+		if n < 24 {
+			return false
+		}
+		let c0 = sb[0]
+		let tbl = self.tableName.Bytes()
+		let tLen = tbl.Len()
+		if c0 == b'I' {
+			// "INSERT INTO <tableName> (version, name, sha256, applied_at_ms, duration_ms, dirty) VALUES ("
+			let p1 = "INSERT INTO ".Bytes()
+			let p2 = " (version, name, sha256, applied_at_ms, duration_ms, dirty) VALUES (".Bytes()
+			let prefixLen = p1.Len() + tLen + p2.Len()
+			if n > prefixLen && BytesMatchAt(sb, 0, p1) && BytesMatchAt(sb, p1.Len(), tbl) &&
+					BytesMatchAt(sb, p1.Len() + tLen, p2) {
+				var end = n
+				if end > prefixLen && sb[end - 1] == b')' {
+					end -= 1
+				}
+				var fStart: Array[I64, 6] = [0, 0, 0, 0, 0, 0]
+				var fEnd: Array[I64, 6] = [0, 0, 0, 0, 0, 0]
+				var fc: I64 = 0
+				var cur = prefixLen
+				var inStr = false
+				var i = prefixLen
+				for i <= end {
+					if i < end && sb[i] == b'\'' {
+						inStr = !inStr
+					} else if i == end || (!inStr && sb[i] == b',') {
+						if fc < 6 {
+							var lo = cur
+							var hi = i
+							for lo < hi && (sb[lo] == b' ' || sb[lo] == b'\t' || sb[lo] == b'\r' || sb[lo] == b'\n') {
+								lo += 1
+							}
+							for hi > lo &&
+									(sb[hi - 1] == b' ' || sb[hi - 1] == b'\t' ||
+									sb[hi - 1] == b'\r' || sb[hi - 1] == b'\n') {
+								hi -= 1
+							}
+							fStart[fc] = lo
+							fEnd[fc] = hi
+						}
+						fc += 1
+						cur = i + 1
+					}
+					i += 1
+				}
+				if fc >= 6 {
+					let ver = ParseI64Range(sb, fStart[0], fEnd[0])
+					let nLo = if fEnd[1] - fStart[1] >= 2 && sb[fStart[1]] == b'\'' && sb[fEnd[1] - 1] == b'\'' {
+						fStart[1] + 1
+					} else {
+						fStart[1]
+					}
+					let nHi = if fEnd[1] - fStart[1] >= 2 && sb[fStart[1]] == b'\'' && sb[fEnd[1] - 1] == b'\'' {
+						fEnd[1] - 1
+					} else {
+						fEnd[1]
+					}
+					let sLo = if fEnd[2] - fStart[2] >= 2 && sb[fStart[2]] == b'\'' && sb[fEnd[2] - 1] == b'\'' {
+						fStart[2] + 1
+					} else {
+						fStart[2]
+					}
+					let sHi = if fEnd[2] - fStart[2] >= 2 && sb[fStart[2]] == b'\'' && sb[fEnd[2] - 1] == b'\'' {
+						fEnd[2] - 1
+					} else {
+						fEnd[2]
+					}
+					let atMs = ParseI64Range(sb, fStart[3], fEnd[3])
+					let durMs = ParseI64Range(sb, fStart[4], fEnd[4])
+					let dirty = ParseI64Range(sb, fStart[5], fEnd[5]) != 0
+					self.applied.Push(AppliedMigration{
+						version: ver
+						name: sql.Slice(nLo, nHi)
+						sha256: sql.Slice(sLo, sHi)
+						appliedAtMs: atMs
+						durationMs: durMs
+						dirty: dirty
+					})
+					return true
+				}
+			}
+			return false
+		}
+		if c0 == b'U' {
+			// "UPDATE <tableName> SET dirty = 0, duration_ms = <dur> WHERE version = <ver>"
+			let p1 = "UPDATE ".Bytes()
+			let p2 = " SET dirty = 0, duration_ms = ".Bytes()
+			let prefixLen = p1.Len() + tLen + p2.Len()
+			if n > prefixLen && BytesMatchAt(sb, 0, p1) && BytesMatchAt(sb, p1.Len(), tbl) &&
+					BytesMatchAt(sb, p1.Len() + tLen, p2) {
+				let wPos = FindBytesSubstr(sb, prefixLen, n, " WHERE version = ")
+				if wPos >= 0 {
+					let dur = ParseI64Range(sb, prefixLen, wPos)
+					let ver = ParseI64Range(sb, wPos + 17, n)
+					var i: I64 = 0
+					for i < self.applied.Len() {
+						if self.applied[i].version == ver {
+							var row = self.applied[i]
+							row.dirty = false
+							row.durationMs = dur
+							self.applied[i] = row
+						}
+						i += 1
+					}
+					return true
+				}
+			}
+			return false
+		}
+		if c0 == b'D' {
+			// "DELETE FROM <tableName> WHERE version = <ver>"
+			let p1 = "DELETE FROM ".Bytes()
+			let p2 = " WHERE version = ".Bytes()
+			let prefixLen = p1.Len() + tLen + p2.Len()
+			if n > prefixLen && BytesMatchAt(sb, 0, p1) && BytesMatchAt(sb, p1.Len(), tbl) &&
+					BytesMatchAt(sb, p1.Len() + tLen, p2) {
+				let ver = ParseI64Range(sb, prefixLen, n)
+				let kept = List[AppliedMigration].WithCapacity(self.applied.Len())
+				var i: I64 = 0
+				for i < self.applied.Len() {
+					if self.applied[i].version != ver {
+						kept.Push(self.applied[i])
+					}
+					i += 1
+				}
+				self.applied = kept
+				return true
+			}
+		}
+		false
+	}
+}
+
+@Inline
+@NoGC
+fun BytesMatchAt(hay: Slice[U8], off: I64, pat: Slice[U8]) -> Bool {
+	let pl = pat.Len()
+	if off + pl > hay.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < pl {
+		if hay[off + i] != pat[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@Inline
+@NoGC
+fun ParseI64Range(b: Slice[U8], start: I64, end: I64) -> I64 {
+	var acc: I64 = 0
+	var i = start
+	for i < end {
+		let c = b[i]
+		if c >= b'0' && c <= b'9' {
+			acc = acc * 10 + (c - b'0') as I64
+		}
+		i += 1
+	}
+	acc
+}
+
+def MockExecutor: MigrationExecutor {
+	pub fun Dialect(self) -> SqlDialect {
+		self.dialect
+	}
+
+	pub fun Exec(var self, sql: String) -> Unit ! MigrateError {
+		self.clockMs += 1
+		if self.failOnSubstr.Bytes().Len() > 0 {
+			match sql.IndexOf(self.failOnSubstr) {
+				.Some(_) => return .Err(NewError(.ExecutionFailed, "mock fault injected on '${self.failOnSubstr}'"))
+				.None => {}
+			}
+		}
+		self.executedSql.Push(sql)
+		_ = self.ApplyInternalStateMutation(sql)
+		.Ok(.())
+	}
+
+	pub fun QueryApplied(self) -> List[AppliedMigration] ! MigrateError {
+		let copy = List[AppliedMigration].WithCapacity(self.applied.Len())
+		var i: I64 = 0
+		for i < self.applied.Len() {
+			copy.Push(self.applied[i])
+			i += 1
+		}
+		.Ok(copy)
+	}
+
+	pub fun AcquireLock(var self, cfg: LockConfig, nowMs: I64) -> Bool ! MigrateError {
+		if self.lockHeld && nowMs < self.lockExpiresAtMs && self.lockOwner != cfg.ownerId {
+			return .Ok(false)
+		}
+		self.lockHeld = true
+		self.lockOwner = cfg.ownerId
+		self.lockExpiresAtMs = nowMs + cfg.leaseTtlMs
+		.Ok(true)
+	}
+
+	pub fun ReleaseLock(var self, cfg: LockConfig) -> Unit ! MigrateError {
+		if self.lockHeld && self.lockOwner == cfg.ownerId {
+			self.lockHeld = false
+			self.lockOwner = ""
+			self.lockExpiresAtMs = 0
+		}
+		.Ok(.())
+	}
+
+	pub fun Begin(var self) -> Unit ! MigrateError {
+		self.txSnapshot.Clear()
+		var i: I64 = 0
+		for i < self.applied.Len() {
+			self.txSnapshot.Push(self.applied[i])
+			i += 1
+		}
+		self.inTx = true
+		.Ok(.())
+	}
+
+	pub fun Commit(var self) -> Unit ! MigrateError {
+		self.inTx = false
+		self.txSnapshot.Clear()
+		.Ok(.())
+	}
+
+	pub fun Rollback(var self) -> Unit ! MigrateError {
+		if self.inTx {
+			self.applied.Clear()
+			var i: I64 = 0
+			for i < self.txSnapshot.Len() {
+				self.applied.Push(self.txSnapshot[i])
+				i += 1
+			}
+			self.inTx = false
+		}
+		.Ok(.())
+	}
+
+	pub fun NowMillis(self) -> I64 {
+		self.clockMs
+	}
+}

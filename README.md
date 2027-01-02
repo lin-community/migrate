@@ -2,7 +2,7 @@
 
 [中文文档](README.zh-CN.md)
 
-A **zero-dependency**, 100% pure-Lin database rolling migration engine with native Lin 0.22 `@Embed("migrations/**/*.sql") core.embed.Fs` support, immutable SHA-256 checksums, multi-replica distributed locking, dirty-state self-lock protection, and zero-downtime rolling-deployment DDL static linting.
+A **zero-dependency**, 100% pure-Lin database rolling migration engine for `Lin 0.22.0` (`>=0.22.0`) with native `@Embed("migrations/**/*.sql") core.embed.Fs` support, immutable SHA-256 checksums, multi-replica distributed locking, dirty-state self-lock protection, and zero-downtime rolling-deployment DDL static linting.
 
 ## Features
 
@@ -26,6 +26,13 @@ A **zero-dependency**, 100% pure-Lin database rolling migration engine with nati
   - Pure-Lin DIP `MigrationExecutor` trait plugs cleanly into `lindb`, `postgres`, `mysql`, `sqlite`, or `db.Database`.
   - Constant-time SHA-256 checksum verification (`VerifyChecksums`), dirty-state lockout (`DirtyDatabase` + explicit `ForceClean`), `MigrateUp`, `MigrateUpSteps`, `MigrateDown`, `Status`, and `DryRun`.
 
+## Installation
+
+```toml
+[dependencies]
+"lin-community/migrate" = "0.1.4"
+```
+
 ## Quick Start
 
 ```lin
@@ -47,14 +54,14 @@ pub fun RunMigrations[E](var exec: E) -> migrate.MigrateReport ! migrate.Migrate
 
 ## Benchmarks
 
-Measured on `aarch64-macos` with `Lin 0.22.0-rc.1` (`--opt speed --samples 5 --time 200ms`):
+Measured on `aarch64-macos` with `Lin 0.22.0` (`lin bench --opt speed --time 100ms --samples 3 .`) on `0.1.4`:
 
-| Benchmark | `0.1.1` Baseline | `0.1.2` Optimized | Speedup | Throughput | Memory / Allocs |
-|---|---|---|---|---|---|
-| `BenchSplitSqlStatements` | `3.2 us` (`637 B / 6`) | **`1.5 us`** | **2.13x** | **`269.3 MB/s`** | `177 B / 2 allocs` |
-| `BenchMigrateUpMock` | `24.5 us` (`9.5 KB / 112`) | **`12.1 us`** | **2.02x** | **`51.3 MB/s`** | `3.6 KB / 26 allocs` |
-| `BenchCheckRollingSafety` | `3.8 us` (`3.4 KB / 5`) | **`2.6 us`** | **1.46x** | **`110.4 MB/s`** | `369 B / 2 allocs` |
-| `BenchLoadEmbedFsMigrations` | `9.7 us` (`6.3 KB / 28`) | **`7.9 us`** | **1.23x** | **`78.3 MB/s`** | `2.0 KB / 15 allocs` |
+| Benchmark | Median (`0.1.4`) | Throughput | Memory / Allocs |
+|---|---|---|---|
+| `BenchLoadEmbedFsMigrations` | **`8.4 us`** | **`74.0 MB/s`** | `1.9 KB / 15 allocs` |
+| `BenchSplitSqlStatements` | **`1.8 us`** | **`230.4 MB/s`** | `173 B / 2 allocs` |
+| `BenchCheckRollingSafety` | **`3.4 us`** | **`83.6 MB/s`** | `368 B / 2 allocs` |
+| `BenchMigrateUpMock` | **`12.6 us`** | **`49.4 MB/s`** | `3.5 KB / 26 allocs` |
 
 ## Cross-Platform Parity
 

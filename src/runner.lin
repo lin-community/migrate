@@ -1,179 +1,5 @@
-//! Pure-Lin DIP `MigrationExecutor` trait, state table `_rail_migrations` SQL builders,
-//! production `MigrationRunner` (lock -> checksum verify -> dirty guard -> rolling safety ->
-//! transactional apply/rollback/dry-run/status/force-clean), and fault-injectable `MockExecutor`.
-
-import std.strings
-
-/// Pure-Lin Dependency Inversion (DIP) database execution contract.
-/// Implement this trait to plug `lindb`, `postgres`, `mysql`, `sqlite`, or `db.Database`
-/// directly into `MigrationRunner` with zero external dependencies in `migrate`.
-pub trait MigrationExecutor {
-	fun Dialect(self) -> SqlDialect
-	fun Exec(var self, sql: String) -> Unit ! MigrateError
-	fun QueryApplied(self) -> List[AppliedMigration] ! MigrateError
-	fun AcquireLock(var self, cfg: LockConfig, nowMs: I64) -> Bool ! MigrateError
-	fun ReleaseLock(var self, cfg: LockConfig) -> Unit ! MigrateError
-	fun Begin(var self) -> Unit ! MigrateError
-	fun Commit(var self) -> Unit ! MigrateError
-	fun Rollback(var self) -> Unit ! MigrateError
-	fun NowMillis(self) -> I64
-}
-
-/// Configuration for `MigrationRunner`.
-pub struct RunnerConfig {
-	pub tableName: String
-	pub lock: LockConfig
-	pub enforceRollingSafety: Bool
-	pub limits: MigrateLimits
-}
-
-def RunnerConfig {
-	pub fun Default(ownerId: String) -> RunnerConfig {
-		RunnerConfig{
-			tableName: "_rail_migrations"
-			lock: LockConfig.Default(ownerId)
-			enforceRollingSafety: false
-			limits: MigrateLimits.Default()
-		}
-	}
-
-	pub fun Validate(self) -> Unit ! MigrateError {
-		try ValidateSqlIdentifier(self.tableName)
-		try self.lock.Validate()
-		try self.limits.Validate()
-		.Ok(.())
-	}
-}
-
-/// Generates dialect-compatible DDL for the `_rail_migrations` tracking table.
-pub fun BuildSchemaTableDdl(dialect: SqlDialect, tableName: String) -> String ! MigrateError {
-	try ValidateSqlIdentifier(tableName)
-	let sb = StringBuilder.WithCapacity(tableName.Len() + 192)
-	sb.Append("CREATE TABLE IF NOT EXISTS ")
-	sb.Append(tableName)
-	match dialect {
-		.Postgres | .LinDb => sb.Append(" (version BIGINT PRIMARY KEY, name VARCHAR(128) NOT NULL, sha256 CHAR(64) NOT NULL, applied_at_ms BIGINT NOT NULL, duration_ms BIGINT NOT NULL, dirty BOOLEAN NOT NULL DEFAULT FALSE)")
-		.MySql => sb.Append(" (version BIGINT PRIMARY KEY, name VARCHAR(128) NOT NULL, sha256 CHAR(64) NOT NULL, applied_at_ms BIGINT NOT NULL, duration_ms BIGINT NOT NULL, dirty TINYINT(1) NOT NULL DEFAULT 0)")
-		.Sqlite => sb.Append(" (version INTEGER PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL, applied_at_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL, dirty INTEGER NOT NULL DEFAULT 0)")
-	}
-	.Ok(sb.Build())
-}
-
-/// Generates SQL inserting a migration row initially marked `dirty = true`.
-pub fun BuildInsertDirtyRowSql(tableName: String, m: Migration, nowMs: I64) -> String ! MigrateError {
-	try ValidateSqlIdentifier(tableName)
-	let safeName = try EscapeSqlLiteral(m.name)
-	let safeSha = try EscapeSqlLiteral(m.sha256)
-	let sb = StringBuilder.WithCapacity(tableName.Len() + safeName.Len() + safeSha.Len() + 128)
-	sb.Append("INSERT INTO ")
-	sb.Append(tableName)
-	sb.Append(" (version, name, sha256, applied_at_ms, duration_ms, dirty) VALUES (")
-	sb.AppendI64(m.version)
-	sb.Append(", '")
-	sb.Append(safeName)
-	sb.Append("', '")
-	sb.Append(safeSha)
-	sb.Append("', ")
-	sb.AppendI64(nowMs)
-	sb.Append(", 0, 1)")
-	.Ok(sb.Build())
-}
-
-/// Generates SQL marking an applied migration row clean (`dirty = false`) with elapsed `durationMs`.
-pub fun BuildMarkCleanRowSql(tableName: String, version: I64, durationMs: I64) -> String ! MigrateError {
-	try ValidateSqlIdentifier(tableName)
-	let sb = StringBuilder.WithCapacity(tableName.Len() + 72)
-	sb.Append("UPDATE ")
-	sb.Append(tableName)
-	sb.Append(" SET dirty = 0, duration_ms = ")
-	sb.AppendI64(durationMs)
-	sb.Append(" WHERE version = ")
-	sb.AppendI64(version)
-	.Ok(sb.Build())
-}
-
-/// Generates SQL deleting a rolled-back or manually cleaned migration row.
-pub fun BuildDeleteRowSql(tableName: String, version: I64) -> String ! MigrateError {
-	try ValidateSqlIdentifier(tableName)
-	let sb = StringBuilder.WithCapacity(tableName.Len() + 48)
-	sb.Append("DELETE FROM ")
-	sb.Append(tableName)
-	sb.Append(" WHERE version = ")
-	sb.AppendI64(version)
-	.Ok(sb.Build())
-}
-
-/// Zero-allocation case-insensitive ASCII check for `CONCURRENTLY` in any statement.
-@NoGC
-fun StatementsContainConcurrently(stmts: Slice[String]) -> Bool {
-	let pat = "CONCURRENTLY".Bytes()
-	let pl = pat.Len()
-	var i: I64 = 0
-	for i < stmts.Len() {
-		let b = stmts[i].Bytes()
-		let n = b.Len()
-		if n >= pl {
-			let last = n - pl
-			var p: I64 = 0
-			for p <= last {
-				var c0 = b[p]
-				if c0 >= b'a' && c0 <= b'z' {
-					c0 = c0 - 32u8
-				}
-				if c0 == b'C' {
-					var ok = true
-					var k: I64 = 1
-					for k < pl {
-						var ck = b[p + k]
-						if ck >= b'a' && ck <= b'z' {
-							ck = ck - 32u8
-						}
-						if ck != pat[k] {
-							ok = false
-							break
-						}
-						k += 1
-					}
-					if ok {
-						return true
-					}
-				}
-				p += 1
-			}
-		}
-		i += 1
-	}
-	false
-}
-
-fun FindAppliedByVersion(applied: Slice[AppliedMigration], version: I64) -> I64 {
-	var i: I64 = 0
-	for i < applied.Len() {
-		if applied[i].version == version {
-			return i
-		}
-		i += 1
-	}
-	-1
-}
-
-fun FindMigrationByVersion(migs: Slice[Migration], version: I64) -> I64 {
-	var lo: I64 = 0
-	var hi: I64 = migs.Len()
-	for lo < hi {
-		let mid = lo + (hi - lo) / 2
-		let mv = migs[mid].version
-		if mv == version {
-			return mid
-		}
-		if mv < version {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	-1
-}
+//! Production `MigrationRunner` orchestrating distributed locking, SHA-256 checksum verification,
+//! dirty-state protection, zero-downtime rolling safety gates, and ordered execution/rollback.
 
 /// Production database migration runner orchestrating locking, SHA-256 verification,
 /// dirty-state protection, zero-downtime rolling safety gates, and ordered execution.
@@ -217,84 +43,11 @@ def MigrationRunner {
 		.Ok(.())
 	}
 
-	fun VerifyChecksumsWithApplied(self, applied: Slice[AppliedMigration]) -> Unit ! MigrateError {
-		let migSl = self.migrations.AsSlice()
-		var i: I64 = 0
-		for i < applied.Len() {
-			let a = applied[i]
-			var prev: I64 = 0
-			for prev < i {
-				if applied[prev].version == a.version {
-					return .Err(NewVersionError(
-						.DuplicateVersion,
-						a.version,
-						"migrate: duplicate applied migration version ${a.version} in state table",
-					))
-				}
-				prev += 1
-			}
-			if a.dirty {
-				return .Err(NewVersionError(
-					.DirtyDatabase,
-					a.version,
-					"migrate: database is dirty at version ${a.version} (${a.name}); resolve and run ForceClean",
-				))
-			}
-			let mIdx = FindMigrationByVersion(migSl, a.version)
-			if mIdx < 0 {
-				return .Err(NewVersionError(
-					.ChecksumMismatch,
-					a.version,
-					"migrate: applied version ${a.version} (${a.name}) is missing from migration source",
-				))
-			}
-			let src = migSl[mIdx]
-			if !ConstantTimeStrEq(a.sha256, src.sha256) {
-				return .Err(NewVersionError(
-					.ChecksumMismatch,
-					a.version,
-					"migrate: SHA-256 checksum mismatch for version ${a.version} (${a.name})",
-				))
-			}
-			i += 1
-		}
-		.Ok(.())
-	}
-
 	/// Verifies that no applied migration is `dirty`, no duplicate applied versions exist,
 	/// and every applied migration's SHA-256 matches the loaded source migration in constant time.
 	pub fun VerifyChecksums[E](self, exec: E) -> Unit ! MigrateError where E: MigrationExecutor {
 		let applied = try exec.QueryApplied()
-		self.VerifyChecksumsWithApplied(applied.AsSlice())
-	}
-
-	/// Rejects any unapplied source migration whose version is lower than the highest already-applied version.
-	fun CheckNoOutOfOrder(self, applied: Slice[AppliedMigration]) -> Unit ! MigrateError {
-		var maxApplied: I64 = 0
-		var i: I64 = 0
-		for i < applied.Len() {
-			if applied[i].version > maxApplied {
-				maxApplied = applied[i].version
-			}
-			i += 1
-		}
-		if maxApplied == 0 {
-			return .Ok(.())
-		}
-		let migSl = self.migrations.AsSlice()
-		var mIdx: I64 = 0
-		for mIdx < migSl.Len() {
-			let m = migSl[mIdx]
-			if m.version < maxApplied && FindAppliedByVersion(applied, m.version) < 0 {
-				return .Err(NewVersionError(
-					.InvalidStep,
-					m.version,
-					"migrate: out-of-order unapplied migration v${m.version} (${m.name}) is lower than applied v${maxApplied}",
-				))
-			}
-			mIdx += 1
-		}
-		.Ok(.())
+		VerifyChecksumsSlice(self.migrations.AsSlice(), applied.AsSlice())
 	}
 
 	/// Computes the full status of every known migration (both source and applied).
@@ -365,9 +118,9 @@ def MigrationRunner {
 	pub fun DryRun[E](self, exec: E) -> List[DryRunStep] ! MigrateError where E: MigrationExecutor {
 		let applied = try exec.QueryApplied()
 		let appSl = applied.AsSlice()
-		try self.VerifyChecksumsWithApplied(appSl)
-		try self.CheckNoOutOfOrder(appSl)
 		let migSl = self.migrations.AsSlice()
+		try VerifyChecksumsSlice(migSl, appSl)
+		try CheckNoOutOfOrderSlice(migSl, appSl)
 		let dialect = exec.Dialect()
 		let plan = List[DryRunStep].New()
 		var i: I64 = 0
@@ -415,30 +168,24 @@ def MigrationRunner {
 		try self.EnsureSchema(var exec)
 		let applied = try exec.QueryApplied()
 		let appSl = applied.AsSlice()
-		try self.VerifyChecksumsWithApplied(appSl)
-		try self.CheckNoOutOfOrder(appSl)
 		let migSl = self.migrations.AsSlice()
+		try VerifyChecksumsSlice(migSl, appSl)
+		try CheckNoOutOfOrderSlice(migSl, appSl)
 		let dialect = exec.Dialect()
 
 		// Collect pending migrations (up to maxSteps)
-		let pending = List[Migration].New()
+		let pendCap = if maxSteps < migSl.Len() {
+			maxSteps
+		} else {
+			migSl.Len()
+		}
+		let pending = List[Migration].WithCapacity(pendCap)
 		var i: I64 = 0
 		for i < migSl.Len() && pending.Len() < maxSteps {
 			let m = migSl[i]
 			if FindAppliedByVersion(appSl, m.version) < 0 {
 				if self.config.enforceRollingSafety {
-					let warns = CheckRollingSafety(m, dialect)
-					var w: I64 = 0
-					for w < warns.Len() {
-						if warns[w].severity == .Error {
-							return .Err(NewVersionError(
-								.UnsafeRolling,
-								m.version,
-								"migrate: unsafe rolling DDL in v${m.version} (${warns[w].rule} line ${warns[w].line}): ${warns[w].message}",
-							))
-						}
-						w += 1
-					}
+					try EnforceRollingSafetyGate(m, dialect)
 				}
 				pending.Push(m)
 			}
@@ -449,52 +196,7 @@ def MigrationRunner {
 		var p: I64 = 0
 		for p < pending.Len() {
 			let m = pending[p]
-			let stmts = try SplitSqlStatements(m.upSql, self.config.limits)
-			let useTx = !(dialect == .Postgres && StatementsContainConcurrently(stmts.AsSlice()))
-			let t0 = exec.NowMillis()
-
-			// Record dirty=true row BEFORE executing statements so crashes leave an explicit dirty lock
-			let dirtySql = try BuildInsertDirtyRowSql(self.config.tableName, m, t0)
-			try exec.Exec(dirtySql)
-
-			if useTx {
-				try exec.Begin()
-			}
-			var sIdx: I64 = 0
-			for sIdx < stmts.Len() {
-				match exec.Exec(stmts[sIdx]) {
-					.Ok(_) => {}
-					.Err(e) => {
-						if useTx {
-							_ = exec.Rollback()
-						}
-						return .Err(NewVersionError(
-							.ExecutionFailed,
-							m.version,
-							"migrate: v${m.version} (${m.name}) failed on stmt #${sIdx + 1}: ${e.message}",
-						))
-					}
-				}
-				sIdx += 1
-			}
-			let elapsed = exec.NowMillis() - t0
-			let cleanSql = try BuildMarkCleanRowSql(self.config.tableName, m.version, if elapsed < 0 { 0 } else { elapsed })
-			if useTx {
-				match exec.Exec(cleanSql) {
-					.Ok(_) => {}
-					.Err(e) => {
-						_ = exec.Rollback()
-						return .Err(NewVersionError(
-							.ExecutionFailed,
-							m.version,
-							"migrate: failed marking v${m.version} clean: ${e.message}",
-						))
-					}
-				}
-				try exec.Commit()
-			} else {
-				try exec.Exec(cleanSql)
-			}
+			try ExecuteMigrationUp(self.config.tableName, self.config.limits, var exec, m, dialect)
 			appliedVers.Push(m.version)
 			p += 1
 		}
@@ -524,28 +226,10 @@ def MigrationRunner {
 
 		try self.EnsureSchema(var exec)
 		let applied = try exec.QueryApplied()
-		try self.VerifyChecksumsWithApplied(applied.AsSlice())
-
-		// Sort applied descending by version
-		let desc = List[AppliedMigration].WithCapacity(applied.Len())
-		var ai: I64 = 0
-		for ai < applied.Len() {
-			desc.Push(applied[ai])
-			ai += 1
-		}
-		var x: I64 = 1
-		for x < desc.Len() {
-			let key = desc[x]
-			var y = x - 1
-			for y >= 0 && desc[y].version < key.version {
-				desc[y + 1] = desc[y]
-				y -= 1
-			}
-			desc[y + 1] = key
-			x += 1
-		}
-
 		let migSl = self.migrations.AsSlice()
+		try VerifyChecksumsSlice(migSl, applied.AsSlice())
+
+		let desc = SortAppliedDesc(applied.AsSlice(), 0)
 		let dialect = exec.Dialect()
 		let rolled = List[I64].WithCapacity(steps)
 		let targetCount = if steps < desc.Len() {
@@ -561,48 +245,7 @@ def MigrationRunner {
 				return .Err(NewVersionError(.NotFound, a.version, "migrate: cannot roll back v${a.version}; missing from source"))
 			}
 			let m = migSl[mIdx]
-			if m.downPath == "" {
-				return .Err(NewVersionError(.MissingDownFile, m.version, "migrate: v${m.version} (${m.name}) has no .down.sql file"))
-			}
-			let stmts = try SplitSqlStatements(m.downSql, self.config.limits)
-			let useTx = !(dialect == .Postgres && StatementsContainConcurrently(stmts.AsSlice()))
-			if useTx {
-				try exec.Begin()
-			}
-			var sIdx: I64 = 0
-			for sIdx < stmts.Len() {
-				match exec.Exec(stmts[sIdx]) {
-					.Ok(_) => {}
-					.Err(e) => {
-						if useTx {
-							_ = exec.Rollback()
-						}
-						return .Err(NewVersionError(
-							.ExecutionFailed,
-							m.version,
-							"migrate: rollback v${m.version} failed on stmt #${sIdx + 1}: ${e.message}",
-						))
-					}
-				}
-				sIdx += 1
-			}
-			let delSql = try BuildDeleteRowSql(self.config.tableName, m.version)
-			if useTx {
-				match exec.Exec(delSql) {
-					.Ok(_) => {}
-					.Err(e) => {
-						_ = exec.Rollback()
-						return .Err(NewVersionError(
-							.ExecutionFailed,
-							m.version,
-							"migrate: failed deleting v${m.version} record: ${e.message}",
-						))
-					}
-				}
-				try exec.Commit()
-			} else {
-				try exec.Exec(delSql)
-			}
+			try ExecuteMigrationDown(self.config.tableName, self.config.limits, var exec, m, dialect)
 			rolled.Push(m.version)
 			k += 1
 		}
@@ -648,8 +291,8 @@ def MigrationRunner {
 		try self.EnsureSchema(var exec)
 		let applied = try exec.QueryApplied()
 		let appSl = applied.AsSlice()
-		try self.VerifyChecksumsWithApplied(appSl)
-		try self.CheckNoOutOfOrder(appSl)
+		try VerifyChecksumsSlice(migSl, appSl)
+		try CheckNoOutOfOrderSlice(migSl, appSl)
 
 		var maxApplied: I64 = 0
 		var ai: I64 = 0
@@ -672,24 +315,13 @@ def MigrationRunner {
 		}
 
 		if targetVersion > maxApplied {
-			let pending = List[Migration].New()
+			let pending = List[Migration].WithCapacity(migSl.Len())
 			var i: I64 = 0
 			for i < migSl.Len() {
 				let m = migSl[i]
 				if m.version <= targetVersion && FindAppliedByVersion(appSl, m.version) < 0 {
 					if self.config.enforceRollingSafety {
-						let warns = CheckRollingSafety(m, dialect)
-						var w: I64 = 0
-						for w < warns.Len() {
-							if warns[w].severity == .Error {
-								return .Err(NewVersionError(
-									.UnsafeRolling,
-									m.version,
-									"migrate: unsafe rolling DDL in v${m.version} (${warns[w].rule} line ${warns[w].line}): ${warns[w].message}",
-								))
-							}
-							w += 1
-						}
+						try EnforceRollingSafetyGate(m, dialect)
 					}
 					pending.Push(m)
 				}
@@ -700,55 +332,7 @@ def MigrationRunner {
 			var p: I64 = 0
 			for p < pending.Len() {
 				let m = pending[p]
-				let stmts = try SplitSqlStatements(m.upSql, self.config.limits)
-				let useTx = !(dialect == .Postgres && StatementsContainConcurrently(stmts.AsSlice()))
-				let t0 = exec.NowMillis()
-
-				let dirtySql = try BuildInsertDirtyRowSql(self.config.tableName, m, t0)
-				try exec.Exec(dirtySql)
-
-				if useTx {
-					try exec.Begin()
-				}
-				var sIdx: I64 = 0
-				for sIdx < stmts.Len() {
-					match exec.Exec(stmts[sIdx]) {
-						.Ok(_) => {}
-						.Err(e) => {
-							if useTx {
-								_ = exec.Rollback()
-							}
-							return .Err(NewVersionError(
-								.ExecutionFailed,
-								m.version,
-								"migrate: v${m.version} (${m.name}) failed on stmt #${sIdx + 1}: ${e.message}",
-							))
-						}
-					}
-					sIdx += 1
-				}
-				let elapsed = exec.NowMillis() - t0
-				let cleanSql = try BuildMarkCleanRowSql(
-					self.config.tableName,
-					m.version,
-					if elapsed < 0 { 0 } else { elapsed },
-				)
-				if useTx {
-					match exec.Exec(cleanSql) {
-						.Ok(_) => {}
-						.Err(e) => {
-							_ = exec.Rollback()
-							return .Err(NewVersionError(
-								.ExecutionFailed,
-								m.version,
-								"migrate: failed marking v${m.version} clean: ${e.message}",
-							))
-						}
-					}
-					try exec.Commit()
-				} else {
-					try exec.Exec(cleanSql)
-				}
+				try ExecuteMigrationUp(self.config.tableName, self.config.limits, var exec, m, dialect)
 				appliedVers.Push(m.version)
 				p += 1
 			}
@@ -763,26 +347,7 @@ def MigrationRunner {
 		}
 
 		// targetVersion < maxApplied: roll back all applied versions > targetVersion in descending order
-		let desc = List[AppliedMigration].WithCapacity(appSl.Len())
-		var di: I64 = 0
-		for di < appSl.Len() {
-			if appSl[di].version > targetVersion {
-				desc.Push(appSl[di])
-			}
-			di += 1
-		}
-		var x: I64 = 1
-		for x < desc.Len() {
-			let key = desc[x]
-			var y = x - 1
-			for y >= 0 && desc[y].version < key.version {
-				desc[y + 1] = desc[y]
-				y -= 1
-			}
-			desc[y + 1] = key
-			x += 1
-		}
-
+		let desc = SortAppliedDesc(appSl, targetVersion)
 		let rolled = List[I64].WithCapacity(desc.Len())
 		var k: I64 = 0
 		for k < desc.Len() {
@@ -792,48 +357,7 @@ def MigrationRunner {
 				return .Err(NewVersionError(.NotFound, a.version, "migrate: cannot roll back v${a.version}; missing from source"))
 			}
 			let m = migSl[mIdx]
-			if m.downPath == "" {
-				return .Err(NewVersionError(.MissingDownFile, m.version, "migrate: v${m.version} (${m.name}) has no .down.sql file"))
-			}
-			let stmts = try SplitSqlStatements(m.downSql, self.config.limits)
-			let useTx = !(dialect == .Postgres && StatementsContainConcurrently(stmts.AsSlice()))
-			if useTx {
-				try exec.Begin()
-			}
-			var sIdx: I64 = 0
-			for sIdx < stmts.Len() {
-				match exec.Exec(stmts[sIdx]) {
-					.Ok(_) => {}
-					.Err(e) => {
-						if useTx {
-							_ = exec.Rollback()
-						}
-						return .Err(NewVersionError(
-							.ExecutionFailed,
-							m.version,
-							"migrate: rollback v${m.version} failed on stmt #${sIdx + 1}: ${e.message}",
-						))
-					}
-				}
-				sIdx += 1
-			}
-			let delSql = try BuildDeleteRowSql(self.config.tableName, m.version)
-			if useTx {
-				match exec.Exec(delSql) {
-					.Ok(_) => {}
-					.Err(e) => {
-						_ = exec.Rollback()
-						return .Err(NewVersionError(
-							.ExecutionFailed,
-							m.version,
-							"migrate: failed deleting v${m.version} record: ${e.message}",
-						))
-					}
-				}
-				try exec.Commit()
-			} else {
-				try exec.Exec(delSql)
-			}
+			try ExecuteMigrationDown(self.config.tableName, self.config.limits, var exec, m, dialect)
 			rolled.Push(m.version)
 			k += 1
 		}
@@ -880,306 +404,5 @@ def MigrationRunner {
 			try exec.Exec(sql)
 		}
 		.Ok(.())
-	}
-}
-
-// --- In-Memory Reference & Fault-Injection `MockExecutor` ---
-
-/// Full-featured in-memory `MigrationExecutor` supporting transactions, lock leases,
-/// checksum tamper simulation, and statement failure injection for deterministic testing.
-pub struct MockExecutor {
-	pub dialect: SqlDialect
-	pub tableName: String
-	pub applied: List[AppliedMigration]
-	pub txSnapshot: List[AppliedMigration]
-	pub inTx: Bool
-	pub executedSql: List[String]
-	pub lockHeld: Bool
-	pub lockOwner: String
-	pub lockExpiresAtMs: I64
-	pub clockMs: I64
-	pub failOnSubstr: String
-}
-
-def MockExecutor {
-	pub fun New(dialect: SqlDialect) -> MockExecutor {
-		MockExecutor{
-			dialect: dialect
-			tableName: "_rail_migrations"
-			applied: List[AppliedMigration].New()
-			txSnapshot: List[AppliedMigration].New()
-			inTx: false
-			executedSql: List[String].New()
-			lockHeld: false
-			lockOwner: ""
-			lockExpiresAtMs: 0
-			clockMs: 1700000000000
-			failOnSubstr: ""
-		}
-	}
-
-	/// Simulates out-of-band database tampering of a stored SHA-256 checksum.
-	pub fun TamperChecksum(var self, version: I64, forgedSha: String) -> Bool {
-		var i: I64 = 0
-		for i < self.applied.Len() {
-			if self.applied[i].version == version {
-				var row = self.applied[i]
-				row.sha256 = forgedSha
-				self.applied[i] = row
-				return true
-			}
-			i += 1
-		}
-		false
-	}
-
-	fun ApplyInternalStateMutation(var self, sql: String) -> Bool {
-		let sb = sql.Bytes()
-		let n = sb.Len()
-		if n < 24 {
-			return false
-		}
-		let c0 = sb[0]
-		let tbl = self.tableName.Bytes()
-		let tLen = tbl.Len()
-		if c0 == b'I' {
-			// "INSERT INTO <tableName> (version, name, sha256, applied_at_ms, duration_ms, dirty) VALUES ("
-			let p1 = "INSERT INTO ".Bytes()
-			let p2 = " (version, name, sha256, applied_at_ms, duration_ms, dirty) VALUES (".Bytes()
-			let prefixLen = p1.Len() + tLen + p2.Len()
-			if n > prefixLen && BytesMatchAt(sb, 0, p1) && BytesMatchAt(sb, p1.Len(), tbl) &&
-					BytesMatchAt(sb, p1.Len() + tLen, p2) {
-				var end = n
-				if end > prefixLen && sb[end - 1] == b')' {
-					end -= 1
-				}
-				var fStart: Array[I64, 6] = [0, 0, 0, 0, 0, 0]
-				var fEnd: Array[I64, 6] = [0, 0, 0, 0, 0, 0]
-				var fc: I64 = 0
-				var cur = prefixLen
-				var inStr = false
-				var i = prefixLen
-				for i <= end {
-					if i < end && sb[i] == b'\'' {
-						inStr = !inStr
-					} else if i == end || (!inStr && sb[i] == b',') {
-						if fc < 6 {
-							var lo = cur
-							var hi = i
-							for lo < hi && (sb[lo] == b' ' || sb[lo] == b'\t' || sb[lo] == b'\r' || sb[lo] == b'\n') {
-								lo += 1
-							}
-							for hi > lo &&
-									(sb[hi - 1] == b' ' || sb[hi - 1] == b'\t' ||
-									sb[hi - 1] == b'\r' || sb[hi - 1] == b'\n') {
-								hi -= 1
-							}
-							fStart[fc] = lo
-							fEnd[fc] = hi
-						}
-						fc += 1
-						cur = i + 1
-					}
-					i += 1
-				}
-				if fc >= 6 {
-					let ver = ParseI64Range(sb, fStart[0], fEnd[0])
-					let nLo = if fEnd[1] - fStart[1] >= 2 && sb[fStart[1]] == b'\'' && sb[fEnd[1] - 1] == b'\'' {
-						fStart[1] + 1
-					} else {
-						fStart[1]
-					}
-					let nHi = if fEnd[1] - fStart[1] >= 2 && sb[fStart[1]] == b'\'' && sb[fEnd[1] - 1] == b'\'' {
-						fEnd[1] - 1
-					} else {
-						fEnd[1]
-					}
-					let sLo = if fEnd[2] - fStart[2] >= 2 && sb[fStart[2]] == b'\'' && sb[fEnd[2] - 1] == b'\'' {
-						fStart[2] + 1
-					} else {
-						fStart[2]
-					}
-					let sHi = if fEnd[2] - fStart[2] >= 2 && sb[fStart[2]] == b'\'' && sb[fEnd[2] - 1] == b'\'' {
-						fEnd[2] - 1
-					} else {
-						fEnd[2]
-					}
-					let atMs = ParseI64Range(sb, fStart[3], fEnd[3])
-					let durMs = ParseI64Range(sb, fStart[4], fEnd[4])
-					let dirty = ParseI64Range(sb, fStart[5], fEnd[5]) != 0
-					self.applied.Push(AppliedMigration{
-						version: ver
-						name: sql.Slice(nLo, nHi)
-						sha256: sql.Slice(sLo, sHi)
-						appliedAtMs: atMs
-						durationMs: durMs
-						dirty: dirty
-					})
-					return true
-				}
-			}
-			return false
-		}
-		if c0 == b'U' {
-			// "UPDATE <tableName> SET dirty = 0, duration_ms = <dur> WHERE version = <ver>"
-			let p1 = "UPDATE ".Bytes()
-			let p2 = " SET dirty = 0, duration_ms = ".Bytes()
-			let prefixLen = p1.Len() + tLen + p2.Len()
-			if n > prefixLen && BytesMatchAt(sb, 0, p1) && BytesMatchAt(sb, p1.Len(), tbl) &&
-					BytesMatchAt(sb, p1.Len() + tLen, p2) {
-				let wPos = FindBytesSubstr(sb, prefixLen, n, " WHERE version = ")
-				if wPos >= 0 {
-					let dur = ParseI64Range(sb, prefixLen, wPos)
-					let ver = ParseI64Range(sb, wPos + 17, n)
-					var i: I64 = 0
-					for i < self.applied.Len() {
-						if self.applied[i].version == ver {
-							var row = self.applied[i]
-							row.dirty = false
-							row.durationMs = dur
-							self.applied[i] = row
-						}
-						i += 1
-					}
-					return true
-				}
-			}
-			return false
-		}
-		if c0 == b'D' {
-			// "DELETE FROM <tableName> WHERE version = <ver>"
-			let p1 = "DELETE FROM ".Bytes()
-			let p2 = " WHERE version = ".Bytes()
-			let prefixLen = p1.Len() + tLen + p2.Len()
-			if n > prefixLen && BytesMatchAt(sb, 0, p1) && BytesMatchAt(sb, p1.Len(), tbl) &&
-					BytesMatchAt(sb, p1.Len() + tLen, p2) {
-				let ver = ParseI64Range(sb, prefixLen, n)
-				let kept = List[AppliedMigration].WithCapacity(self.applied.Len())
-				var i: I64 = 0
-				for i < self.applied.Len() {
-					if self.applied[i].version != ver {
-						kept.Push(self.applied[i])
-					}
-					i += 1
-				}
-				self.applied = kept
-				return true
-			}
-		}
-		false
-	}
-}
-
-@Inline
-@NoGC
-fun BytesMatchAt(hay: Slice[U8], off: I64, pat: Slice[U8]) -> Bool {
-	let pl = pat.Len()
-	if off + pl > hay.Len() {
-		return false
-	}
-	var i: I64 = 0
-	for i < pl {
-		if hay[off + i] != pat[i] {
-			return false
-		}
-		i += 1
-	}
-	true
-}
-
-@Inline
-@NoGC
-fun ParseI64Range(b: Slice[U8], start: I64, end: I64) -> I64 {
-	var acc: I64 = 0
-	var i = start
-	for i < end {
-		let c = b[i]
-		if c >= b'0' && c <= b'9' {
-			acc = acc * 10 + (c - b'0') as I64
-		}
-		i += 1
-	}
-	acc
-}
-
-def MockExecutor: MigrationExecutor {
-	pub fun Dialect(self) -> SqlDialect {
-		self.dialect
-	}
-
-	pub fun Exec(var self, sql: String) -> Unit ! MigrateError {
-		self.clockMs += 1
-		if self.failOnSubstr.Bytes().Len() > 0 {
-			match sql.IndexOf(self.failOnSubstr) {
-				.Some(_) => return .Err(NewError(.ExecutionFailed, "mock fault injected on '${self.failOnSubstr}'"))
-				.None => {}
-			}
-		}
-		self.executedSql.Push(sql)
-		_ = self.ApplyInternalStateMutation(sql)
-		.Ok(.())
-	}
-
-	pub fun QueryApplied(self) -> List[AppliedMigration] ! MigrateError {
-		let copy = List[AppliedMigration].WithCapacity(self.applied.Len())
-		var i: I64 = 0
-		for i < self.applied.Len() {
-			copy.Push(self.applied[i])
-			i += 1
-		}
-		.Ok(copy)
-	}
-
-	pub fun AcquireLock(var self, cfg: LockConfig, nowMs: I64) -> Bool ! MigrateError {
-		if self.lockHeld && nowMs < self.lockExpiresAtMs && self.lockOwner != cfg.ownerId {
-			return .Ok(false)
-		}
-		self.lockHeld = true
-		self.lockOwner = cfg.ownerId
-		self.lockExpiresAtMs = nowMs + cfg.leaseTtlMs
-		.Ok(true)
-	}
-
-	pub fun ReleaseLock(var self, cfg: LockConfig) -> Unit ! MigrateError {
-		if self.lockHeld && self.lockOwner == cfg.ownerId {
-			self.lockHeld = false
-			self.lockOwner = ""
-			self.lockExpiresAtMs = 0
-		}
-		.Ok(.())
-	}
-
-	pub fun Begin(var self) -> Unit ! MigrateError {
-		self.txSnapshot.Clear()
-		var i: I64 = 0
-		for i < self.applied.Len() {
-			self.txSnapshot.Push(self.applied[i])
-			i += 1
-		}
-		self.inTx = true
-		.Ok(.())
-	}
-
-	pub fun Commit(var self) -> Unit ! MigrateError {
-		self.inTx = false
-		self.txSnapshot.Clear()
-		.Ok(.())
-	}
-
-	pub fun Rollback(var self) -> Unit ! MigrateError {
-		if self.inTx {
-			self.applied.Clear()
-			var i: I64 = 0
-			for i < self.txSnapshot.Len() {
-				self.applied.Push(self.txSnapshot[i])
-				i += 1
-			}
-			self.inTx = false
-		}
-		.Ok(.())
-	}
-
-	pub fun NowMillis(self) -> I64 {
-		self.clockMs
 	}
 }

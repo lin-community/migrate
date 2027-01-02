@@ -1,0 +1,219 @@
+//! Internal verification, sorting, and single-migration execution helpers for `MigrationRunner`.
+
+fun VerifyChecksumsSlice(migSl: Slice[Migration], applied: Slice[AppliedMigration]) -> Unit ! MigrateError {
+	var i: I64 = 0
+	for i < applied.Len() {
+		let a = applied[i]
+		var prev: I64 = 0
+		for prev < i {
+			if applied[prev].version == a.version {
+				return .Err(NewVersionError(
+					.DuplicateVersion,
+					a.version,
+					"migrate: duplicate applied migration version ${a.version} in state table",
+				))
+			}
+			prev += 1
+		}
+		if a.dirty {
+			return .Err(NewVersionError(
+				.DirtyDatabase,
+				a.version,
+				"migrate: database is dirty at version ${a.version} (${a.name}); resolve and run ForceClean",
+			))
+		}
+		let mIdx = FindMigrationByVersion(migSl, a.version)
+		if mIdx < 0 {
+			return .Err(NewVersionError(
+				.ChecksumMismatch,
+				a.version,
+				"migrate: applied version ${a.version} (${a.name}) is missing from migration source",
+			))
+		}
+		let src = migSl[mIdx]
+		if !ConstantTimeStrEq(a.sha256, src.sha256) {
+			return .Err(NewVersionError(
+				.ChecksumMismatch,
+				a.version,
+				"migrate: SHA-256 checksum mismatch for version ${a.version} (${a.name})",
+			))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun CheckNoOutOfOrderSlice(migSl: Slice[Migration], applied: Slice[AppliedMigration]) -> Unit ! MigrateError {
+	var maxApplied: I64 = 0
+	var i: I64 = 0
+	for i < applied.Len() {
+		if applied[i].version > maxApplied {
+			maxApplied = applied[i].version
+		}
+		i += 1
+	}
+	if maxApplied == 0 {
+		return .Ok(.())
+	}
+	var mIdx: I64 = 0
+	for mIdx < migSl.Len() {
+		let m = migSl[mIdx]
+		if m.version < maxApplied && FindAppliedByVersion(applied, m.version) < 0 {
+			return .Err(NewVersionError(
+				.InvalidStep,
+				m.version,
+				"migrate: out-of-order unapplied migration v${m.version} (${m.name}) is lower than applied v${maxApplied}",
+			))
+		}
+		mIdx += 1
+	}
+	.Ok(.())
+}
+
+@Inline
+fun EnforceRollingSafetyGate(m: Migration, dialect: SqlDialect) -> Unit ! MigrateError {
+	let warns = CheckRollingSafety(m, dialect)
+	var w: I64 = 0
+	for w < warns.Len() {
+		if warns[w].severity == .Error {
+			return .Err(NewVersionError(
+				.UnsafeRolling,
+				m.version,
+				"migrate: unsafe rolling DDL in v${m.version} (${warns[w].rule} line ${warns[w].line}): ${warns[w].message}",
+			))
+		}
+		w += 1
+	}
+	.Ok(.())
+}
+
+fun SortAppliedDesc(applied: Slice[AppliedMigration], minVersionExclusive: I64) -> List[AppliedMigration] {
+	let desc = List[AppliedMigration].WithCapacity(applied.Len())
+	var ai: I64 = 0
+	for ai < applied.Len() {
+		if applied[ai].version > minVersionExclusive {
+			desc.Push(applied[ai])
+		}
+		ai += 1
+	}
+	var x: I64 = 1
+	for x < desc.Len() {
+		let key = desc[x]
+		var y = x - 1
+		for y >= 0 && desc[y].version < key.version {
+			desc[y + 1] = desc[y]
+			y -= 1
+		}
+		desc[y + 1] = key
+		x += 1
+	}
+	desc
+}
+
+fun ExecuteMigrationUp[E](
+	tableName: String,
+	limits: MigrateLimits,
+	var exec: E,
+	m: Migration,
+	dialect: SqlDialect,
+) -> Unit ! MigrateError where E: MigrationExecutor {
+	let stmts = try SplitSqlStatements(m.upSql, limits)
+	let useTx = !(dialect == .Postgres && StatementsContainConcurrently(stmts.AsSlice()))
+	let t0 = exec.NowMillis()
+
+	// Record dirty=true row BEFORE executing statements so crashes leave an explicit dirty lock
+	let dirtySql = try BuildInsertDirtyRowSql(tableName, m, t0)
+	try exec.Exec(dirtySql)
+
+	if useTx {
+		try exec.Begin()
+	}
+	var sIdx: I64 = 0
+	for sIdx < stmts.Len() {
+		match exec.Exec(stmts[sIdx]) {
+			.Ok(_) => {}
+			.Err(e) => {
+				if useTx {
+					_ = exec.Rollback()
+				}
+				return .Err(NewVersionError(
+					.ExecutionFailed,
+					m.version,
+					"migrate: v${m.version} (${m.name}) failed on stmt #${sIdx + 1}: ${e.message}",
+				))
+			}
+		}
+		sIdx += 1
+	}
+	let elapsed = exec.NowMillis() - t0
+	let cleanSql = try BuildMarkCleanRowSql(tableName, m.version, if elapsed < 0 { 0 } else { elapsed })
+	if useTx {
+		match exec.Exec(cleanSql) {
+			.Ok(_) => {}
+			.Err(e) => {
+				_ = exec.Rollback()
+				return .Err(NewVersionError(
+					.ExecutionFailed,
+					m.version,
+					"migrate: failed marking v${m.version} clean: ${e.message}",
+				))
+			}
+		}
+		try exec.Commit()
+	} else {
+		try exec.Exec(cleanSql)
+	}
+	.Ok(.())
+}
+
+fun ExecuteMigrationDown[E](
+	tableName: String,
+	limits: MigrateLimits,
+	var exec: E,
+	m: Migration,
+	dialect: SqlDialect,
+) -> Unit ! MigrateError where E: MigrationExecutor {
+	if m.downPath == "" {
+		return .Err(NewVersionError(.MissingDownFile, m.version, "migrate: v${m.version} (${m.name}) has no .down.sql file"))
+	}
+	let stmts = try SplitSqlStatements(m.downSql, limits)
+	let useTx = !(dialect == .Postgres && StatementsContainConcurrently(stmts.AsSlice()))
+	if useTx {
+		try exec.Begin()
+	}
+	var sIdx: I64 = 0
+	for sIdx < stmts.Len() {
+		match exec.Exec(stmts[sIdx]) {
+			.Ok(_) => {}
+			.Err(e) => {
+				if useTx {
+					_ = exec.Rollback()
+				}
+				return .Err(NewVersionError(
+					.ExecutionFailed,
+					m.version,
+					"migrate: rollback v${m.version} failed on stmt #${sIdx + 1}: ${e.message}",
+				))
+			}
+		}
+		sIdx += 1
+	}
+	let delSql = try BuildDeleteRowSql(tableName, m.version)
+	if useTx {
+		match exec.Exec(delSql) {
+			.Ok(_) => {}
+			.Err(e) => {
+				_ = exec.Rollback()
+				return .Err(NewVersionError(
+					.ExecutionFailed,
+					m.version,
+					"migrate: failed deleting v${m.version} record: ${e.message}",
+				))
+			}
+		}
+		try exec.Commit()
+	} else {
+		try exec.Exec(delSql)
+	}
+	.Ok(.())
+}

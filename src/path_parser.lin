@@ -1,0 +1,188 @@
+//! Migration entry path validation and filename parser (`NNNN_slug.(up|down).sql`
+//! with optional dialect subdirectory override).
+
+/// Parsed metadata for a single validated migration file path.
+pub struct ParsedMigrationPath {
+	pub version: I64
+	pub name: String
+	pub direction: MigrationDirection
+	pub dialectDir: ?SqlDialect
+}
+
+fun IsAsciiAlphaNumOrDash(c: U8) -> Bool {
+	(c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_' || c == b'-'
+}
+
+/// Compares ASCII byte slice `b[s..e)` against lowercase literal `lit` case-insensitively without allocating.
+@Inline
+fun SliceEqAsciiLower(b: Slice[U8], s: I64, e: I64, lit: String) -> Bool {
+	let lb = lit.Bytes()
+	if e - s != lb.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < lb.Len() {
+		var c = b[s + i]
+		if c >= b'A' && c <= b'Z' {
+			c = c + 32u8
+		}
+		if c != lb[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Checks if byte slice `b[s..e)` ends with ASCII `suffix` without allocating.
+@Inline
+fun SliceEndsWithBytes(b: Slice[U8], s: I64, e: I64, suffix: String) -> Bool {
+	let sb = suffix.Bytes()
+	let sl = sb.Len()
+	if e - s < sl {
+		return false
+	}
+	let base = e - sl
+	var i: I64 = 0
+	for i < sl {
+		if b[base + i] != sb[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun ParseDialectSlice(b: Slice[U8], s: I64, e: I64) -> ?SqlDialect {
+	if SliceEqAsciiLower(b, s, e, "postgres") || SliceEqAsciiLower(b, s, e, "postgresql") ||
+			SliceEqAsciiLower(b, s, e, "pg") {
+		return .Some(.Postgres)
+	}
+	if SliceEqAsciiLower(b, s, e, "mysql") || SliceEqAsciiLower(b, s, e, "mariadb") {
+		return .Some(.MySql)
+	}
+	if SliceEqAsciiLower(b, s, e, "lindb") {
+		return .Some(.LinDb)
+	}
+	if SliceEqAsciiLower(b, s, e, "sqlite") || SliceEqAsciiLower(b, s, e, "sqlite3") {
+		return .Some(.Sqlite)
+	}
+	.None
+}
+
+/// Validates a relative migration path (blocking `..`, absolute paths, backslashes, and control chars)
+/// and parses `NNNN_slug.up.sql` / `NNNN_slug.down.sql` with optional dialect subdirectory.
+pub fun ParseMigrationEntryPath(rawPath: String, maxPathBytes: I64) -> ?ParsedMigrationPath ! MigrateError {
+	let b = rawPath.Bytes()
+	let n = b.Len()
+	if n == 0 || n > maxPathBytes {
+		return .Err(NewError(.InvalidPath, "migrate: path length out of bounds"))
+	}
+	if b[0] == b'/' || b[0] == b'\\' {
+		return .Err(NewError(.InvalidPath, "migrate: absolute path forbidden: ${rawPath}"))
+	}
+
+	// Single-pass validation & segment boundary tracking (zero List/String allocs per segment)
+	var segStart: I64 = 0
+	var prevSegStart: I64 = -1
+	var prevSegEnd: I64 = -1
+	var baseStart: I64 = 0
+	var k: I64 = 0
+	for k <= n {
+		if k < n {
+			let c = b[k]
+			if c == b'\\' || c < 0x20u8 || c == 0x7Fu8 {
+				return .Err(NewError(.InvalidPath, "migrate: illegal character in path: ${rawPath}"))
+			}
+		}
+		if k == n || b[k] == b'/' {
+			let segLen = k - segStart
+			if segLen == 0 {
+				return .Err(NewError(.InvalidPath, "migrate: empty path segment in ${rawPath}"))
+			}
+			if (segLen == 1 && b[segStart] == b'.') ||
+					(segLen == 2 && b[segStart] == b'.' && b[segStart + 1] == b'.') {
+				return .Err(NewError(.InvalidPath, "migrate: path traversal forbidden in ${rawPath}"))
+			}
+			if k == n {
+				baseStart = segStart
+			} else {
+				prevSegStart = segStart
+				prevSegEnd = k
+			}
+			segStart = k + 1
+		}
+		k += 1
+	}
+
+	// Ignore non-.sql auxiliary files cleanly
+	if !SliceEndsWithBytes(b, baseStart, n, ".sql") {
+		return .Ok(.None)
+	}
+
+	var dialectOpt: ?SqlDialect = .None
+	if prevSegStart >= 0 {
+		dialectOpt = ParseDialectSlice(b, prevSegStart, prevSegEnd)
+	}
+
+	var dir: MigrationDirection = .Up
+	var stemEnd: I64 = 0
+	if SliceEndsWithBytes(b, baseStart, n, ".up.sql") {
+		dir = .Up
+		stemEnd = n - 7
+	} else if SliceEndsWithBytes(b, baseStart, n, ".down.sql") {
+		dir = .Down
+		stemEnd = n - 9
+	} else {
+		return .Err(NewError(.InvalidFilename, "migrate: migration file must end with .up.sql or .down.sql: ${rawPath}"))
+	}
+
+	var underIdx: I64 = -1
+	var u = baseStart
+	for u < stemEnd {
+		if b[u] == b'_' {
+			underIdx = u
+			break
+		}
+		u += 1
+	}
+	let verLen = underIdx - baseStart
+	let slugLen = stemEnd - (underIdx + 1)
+	if underIdx <= baseStart || verLen > 16 || slugLen <= 0 || slugLen > 128 {
+		return .Err(NewError(.InvalidFilename, "migrate: expected NNNN_slug.(up|down).sql, got ${rawPath}"))
+	}
+
+	var ver: I64 = 0
+	var vi = baseStart
+	for vi < underIdx {
+		let c = b[vi]
+		if c < b'0' || c > b'9' {
+			return .Err(NewError(.InvalidFilename, "migrate: non-digit version prefix in ${rawPath}"))
+		}
+		let d = (c - b'0') as I64
+		if ver > (9223372036854775807 - d) / 10 {
+			return .Err(NewError(.InvalidFilename, "migrate: version number overflow in ${rawPath}"))
+		}
+		ver = ver * 10 + d
+		vi += 1
+	}
+	if ver <= 0 {
+		return .Err(NewError(.InvalidFilename, "migrate: version number must be > 0 in ${rawPath}"))
+	}
+
+	var si = underIdx + 1
+	for si < stemEnd {
+		if !IsAsciiAlphaNumOrDash(b[si]) {
+			return .Err(NewError(.InvalidFilename, "migrate: illegal slug character in ${rawPath}"))
+		}
+		si += 1
+	}
+	let slug = rawPath.Slice(underIdx + 1, stemEnd)
+
+	.Ok(.Some(ParsedMigrationPath{
+		version: ver
+		name: slug
+		direction: dir
+		dialectDir: dialectOpt
+	}))
+}

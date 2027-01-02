@@ -2,7 +2,7 @@
 
 [English README](README.md)
 
-**零外部依赖**、100% 纯 Lin 实现的生产级数据库滚动迁移引擎，原生支持 Lin 0.22 `@Embed("migrations/**/*.sql") core.embed.Fs` 编译期零 GC 嵌入、SHA-256 不可变校验和、多副本分布式迁移锁、脏状态自锁保护与零停机滚动发布 DDL 静态安检。
+**零外部依赖**、100% 纯 Lin 实现的生产级数据库滚动迁移引擎，适配 `Lin 0.22.0`（`>=0.22.0`），原生支持 `@Embed("migrations/**/*.sql") core.embed.Fs` 编译期零 GC 嵌入、SHA-256 不可变校验和、多副本分布式迁移锁、脏状态自锁保护与零停机滚动发布 DDL 静态安检。
 
 ## 核心能力
 
@@ -26,6 +26,13 @@
   - 纯 Lin DIP `MigrationExecutor` Trait，零外部依赖即可无缝对接 `lindb`、`postgres`、`mysql`、`sqlite` 与 `db.Database`。
   - 恒定时间 SHA-256 篡改检测（`VerifyChecksums`）、脏状态自锁（`DirtyDatabase` + 显式 `ForceClean`）、`MigrateUp`、`MigrateUpSteps`、`MigrateDown`、`Status` 与 `DryRun`。
 
+## 安装
+
+```toml
+[dependencies]
+"lin-community/migrate" = "0.1.4"
+```
+
 ## 快速上手
 
 ```lin
@@ -47,14 +54,14 @@ pub fun RunMigrations[E](var exec: E) -> migrate.MigrateReport ! migrate.Migrate
 
 ## 基准测试
 
-测试环境：`aarch64-macos`，`Lin 0.22.0-rc.1`（`--opt speed --samples 5 --time 200ms`）：
+测试环境：`aarch64-macos`，`Lin 0.22.0`（`lin bench --opt speed --time 100ms --samples 3 .`），版本 `0.1.4`：
 
-| 基准项 | `0.1.1` 基线 | `0.1.2` 优化后 | 加速比 | 吞吐量 | 内存 / 分配次数 |
-|---|---|---|---|---|---|
-| `BenchSplitSqlStatements` | `3.2 us`（`637 B / 6`） | **`1.5 us`** | **2.13x** | **`269.3 MB/s`** | `177 B / 2 allocs` |
-| `BenchMigrateUpMock` | `24.5 us`（`9.5 KB / 112`） | **`12.1 us`** | **2.02x** | **`51.3 MB/s`** | `3.6 KB / 26 allocs` |
-| `BenchCheckRollingSafety` | `3.8 us`（`3.4 KB / 5`） | **`2.6 us`** | **1.46x** | **`110.4 MB/s`** | `369 B / 2 allocs` |
-| `BenchLoadEmbedFsMigrations` | `9.7 us`（`6.3 KB / 28`） | **`7.9 us`** | **1.23x** | **`78.3 MB/s`** | `2.0 KB / 15 allocs` |
+| 基准项 | 中位数（`0.1.4`） | 吞吐量 | 内存 / 分配次数 |
+|---|---|---|---|
+| `BenchLoadEmbedFsMigrations` | **`8.4 us`** | **`74.0 MB/s`** | `1.9 KB / 15 allocs` |
+| `BenchSplitSqlStatements` | **`1.8 us`** | **`230.4 MB/s`** | `173 B / 2 allocs` |
+| `BenchCheckRollingSafety` | **`3.4 us`** | **`83.6 MB/s`** | `368 B / 2 allocs` |
+| `BenchMigrateUpMock` | **`12.6 us`** | **`49.4 MB/s`** | `3.5 KB / 26 allocs` |
 
 ## 跨平台一致性
 

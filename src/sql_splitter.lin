@@ -1,0 +1,445 @@
+//! Quote-, comment-, dollar-quote-, and directive-aware single-pass SQL statement splitter.
+
+fun IsDollarTagStart(c: U8) -> Bool {
+	(c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_'
+}
+
+fun IsDollarTagCont(c: U8) -> Bool {
+	IsDollarTagStart(c) || (c >= b'0' && c <= b'9')
+}
+
+/// Checks if a single line (without trailing `\r`/`\n`) is a `-- +migrate StatementBegin` or `StatementEnd` directive
+/// with zero heap allocations.
+fun MatchMigrateDirective(b: Slice[U8], start: I64, end: I64) -> I64 {
+	var i = start
+	for i < end && (b[i] == b' ' || b[i] == b'\t') {
+		i += 1
+	}
+	if !HasBytes(end, i, 2) || b[i] != b'-' || b[i + 1] != b'-' {
+		return 0
+	}
+	i += 2
+	for i < end && (b[i] == b' ' || b[i] == b'\t') {
+		i += 1
+	}
+	if !HasBytes(end, i, 21) || b[i] != b'+' {
+		return 0
+	}
+	var e = end
+	for e > i && (b[e - 1] == b' ' || b[e - 1] == b'\t' || b[e - 1] == b'\r') {
+		e -= 1
+	}
+	let len = e - i
+	if len == 23 {
+		let pat = "+migrate StatementBegin".Bytes()
+		var k: I64 = 0
+		for k < 23 {
+			if b[i + k] != pat[k] {
+				return 0
+			}
+			k += 1
+		}
+		return 1
+	}
+	if len == 21 {
+		let pat = "+migrate StatementEnd".Bytes()
+		var k: I64 = 0
+		for k < 21 {
+			if b[i + k] != pat[k] {
+				return 0
+			}
+			k += 1
+		}
+		return 2
+	}
+	0
+}
+
+/// Returns `true` if `b[start..end)` contains at least one non-whitespace, non-comment SQL token.
+fun SliceHasExecutableSql(b: Slice[U8], start: I64, end: I64) -> Bool {
+	var i = start
+	for i < end {
+		let c = b[i]
+		if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+			i += 1
+			continue
+		}
+		if c == b'-' && HasBytes(end, i + 1, 1) && b[i + 1] == b'-' {
+			i += 2
+			for i < end && b[i] != b'\n' {
+				i += 1
+			}
+			continue
+		}
+		if c == b'/' && HasBytes(end, i + 1, 1) && b[i + 1] == b'*' {
+			i += 2
+			var depth: I64 = 1
+			for i < end && depth > 0 {
+				if b[i] == b'/' && HasBytes(end, i + 1, 1) && b[i + 1] == b'*' {
+					depth += 1
+					i += 2
+				} else if b[i] == b'*' && HasBytes(end, i + 1, 1) && b[i + 1] == b'/' {
+					depth -= 1
+					i += 2
+				} else {
+					i += 1
+				}
+			}
+			continue
+		}
+		return true
+	}
+	false
+}
+
+@Inline
+fun TrimAsciiString(sql: String, b: Slice[U8], start: I64, end: I64) -> String {
+	var s = start
+	var e = end
+	for s < e && (b[s] == b' ' || b[s] == b'\t' || b[s] == b'\r' || b[s] == b'\n') {
+		s += 1
+	}
+	for e > s && (b[e - 1] == b' ' || b[e - 1] == b'\t' || b[e - 1] == b'\r' || b[e - 1] == b'\n') {
+		e -= 1
+	}
+	sql.Slice(s, e)
+}
+
+/// Fast `@NoGC` scan advancing past ordinary non-delimiter SQL bytes once `hasExec` is already true.
+@Inline
+@NoGC
+fun ScanSqlPlainExec(b: Slice[U8], n: I64, start: I64) -> I64 {
+	var i = start
+	for i < n {
+		let ch = b[i]
+		if (ch > b';' && ch != b'`') || ch == b' ' || (ch >= b'0' && ch <= b'9') {
+			i += 1
+			continue
+		}
+		if ch == b'\n' || ch == b';' || ch == b'-' || ch == b'/' || ch == b'\'' ||
+				ch == b'"' || ch == b'`' || ch == b'$' {
+			break
+		}
+		i += 1
+	}
+	i
+}
+
+/// Detects a PostgreSQL dollar-quote delimiter (`$$` or `$tag$`) starting at `b[pos]`.
+/// Returns the end offset (exclusive, just past the second `$`) or `-1` if not a dollar-quote.
+fun ParseDollarTagEnd(b: Slice[U8], n: I64, pos: I64) -> I64 {
+	if !HasBytes(n, pos, 2) || b[pos] != b'$' {
+		return -1
+	}
+	if b[pos + 1] == b'$' {
+		return pos + 2
+	}
+	if !IsDollarTagStart(b[pos + 1]) {
+		return -1
+	}
+	var j = pos + 2
+	// Bound tag length to 64 bytes
+	let maxEnd = if n - pos > 66 { pos + 66 } else { n }
+	for j < maxEnd {
+		let c = b[j]
+		if c == b'$' {
+			return j + 1
+		}
+		if !IsDollarTagCont(c) {
+			return -1
+		}
+		j += 1
+	}
+	-1
+}
+
+fun MatchesSliceAt(b: Slice[U8], n: I64, pos: I64, tagStart: I64, tagLen: I64) -> Bool {
+	if !HasBytes(n, pos, tagLen) {
+		return false
+	}
+	var k: I64 = 0
+	for k < tagLen {
+		if b[pos + k] != b[tagStart + k] {
+			return false
+		}
+		k += 1
+	}
+	true
+}
+
+/// Splits a SQL migration script into individual executable statements while respecting:
+/// - `-- +migrate StatementBegin` / `-- +migrate StatementEnd` raw blocks
+/// - Single-quoted strings (`'...'` with `''` and `\'`)
+/// - Double-quoted identifiers (`"..."` with `""`) & MySQL backticks (`` `...` ``)
+/// - PostgreSQL dollar-quoted strings (`$$...$$` and `$tag$...$tag$`)
+/// - Line comments (`-- ...`) and nested block comments (`/* ... */`)
+pub fun SplitSqlStatements(sql: String, limits: MigrateLimits) -> List[String] ! MigrateError {
+	try limits.Validate()
+	let b = sql.Bytes()
+	let n = b.Len()
+	if n > limits.maxFileBytes {
+		return .Err(NewError(.LimitExceeded, "migrate: SQL file exceeds maxFileBytes"))
+	}
+	let out = List[String].WithCapacity(8)
+	var stmtStart: I64 = 0
+	var i: I64 = 0
+	var inBlockMode = false
+	var blockBodyStart: I64 = 0
+	var hasExec = false
+	var atLineStart = true
+
+	for i < n {
+		if inBlockMode || atLineStart {
+			atLineStart = false
+			var probe = i
+			if !inBlockMode {
+				for probe < n && (b[probe] == b' ' || b[probe] == b'\t') {
+					probe += 1
+				}
+			}
+			if inBlockMode || (probe + 1 < n && b[probe] == b'-' && b[probe + 1] == b'-') {
+				var lineEnd = probe
+				for lineEnd < n && b[lineEnd] != b'\n' {
+					lineEnd += 1
+				}
+				let dirCode = MatchMigrateDirective(b, i, lineEnd)
+				if dirCode == 1 {
+					if inBlockMode {
+						return .Err(NewError(.SqlSyntax, "migrate: nested StatementBegin directive"))
+					}
+					if hasExec {
+						if out.Len() >= limits.maxStatementsPerFile {
+							return .Err(NewError(.LimitExceeded, "migrate: statement count exceeds maxStatementsPerFile"))
+						}
+						out.Push(TrimAsciiString(sql, b, stmtStart, i))
+						hasExec = false
+					}
+					inBlockMode = true
+					i = if lineEnd < n { lineEnd + 1 } else { lineEnd }
+					blockBodyStart = i
+					stmtStart = i
+					atLineStart = true
+					continue
+				} else if dirCode == 2 {
+					if !inBlockMode {
+						return .Err(NewError(.SqlSyntax, "migrate: unmatched StatementEnd directive"))
+					}
+					if SliceHasExecutableSql(b, blockBodyStart, i) {
+						if out.Len() >= limits.maxStatementsPerFile {
+							return .Err(NewError(.LimitExceeded, "migrate: statement count exceeds maxStatementsPerFile"))
+						}
+						out.Push(TrimAsciiString(sql, b, blockBodyStart, i))
+					}
+					inBlockMode = false
+					hasExec = false
+					i = if lineEnd < n { lineEnd + 1 } else { lineEnd }
+					stmtStart = i
+					atLineStart = true
+					continue
+				}
+				if inBlockMode {
+					i = if lineEnd < n { lineEnd + 1 } else { lineEnd }
+					atLineStart = true
+					continue
+				}
+				// Plain line comment at start of line: skip straight past newline.
+				i = if lineEnd < n { lineEnd + 1 } else { lineEnd }
+				atLineStart = true
+				continue
+			}
+			i = probe
+			if i >= n {
+				break
+			}
+		}
+
+		let c = b[i]
+		// Fast inner scan over ordinary non-delimiter SQL bytes.
+		if c != b'\n' && c != b';' && c != b'-' && c != b'/' && c != b'\'' && c != b'"' && c != b'`' && c != b'$' {
+			if !hasExec {
+				for i < n {
+					let ch = b[i]
+					if ch == b' ' || ch == b'\t' || ch == b'\r' {
+						i += 1
+						continue
+					}
+					if ch == b'\n' || ch == b';' || ch == b'-' || ch == b'/' || ch == b'\'' ||
+							ch == b'"' || ch == b'`' || ch == b'$' {
+						break
+					}
+					hasExec = true
+					i = ScanSqlPlainExec(b, n, i + 1)
+					break
+				}
+			} else {
+				i = ScanSqlPlainExec(b, n, i + 1)
+			}
+			continue
+		}
+		if c == b'\n' {
+			i += 1
+			atLineStart = true
+			continue
+		}
+		// 1) Line comment `-- ...`
+		if c == b'-' {
+			if i + 1 < n && b[i + 1] == b'-' {
+				i += 2
+				for i < n && b[i] != b'\n' {
+					i += 1
+				}
+				continue
+			}
+			hasExec = true
+			i += 1
+			continue
+		}
+		// 2) Block comment `/* ... */` (nested-aware)
+		if c == b'/' {
+			if i + 1 < n && b[i + 1] == b'*' {
+				i += 2
+				var depth: I64 = 1
+				for i < n && depth > 0 {
+					if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+						depth += 1
+						i += 2
+					} else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+						depth -= 1
+						i += 2
+					} else {
+						i += 1
+					}
+				}
+				if depth != 0 {
+					return .Err(NewError(.SqlSyntax, "migrate: unterminated block comment"))
+				}
+				continue
+			}
+			hasExec = true
+			i += 1
+			continue
+		}
+		// 3) Single-quoted string literal
+		if c == b'\'' {
+			hasExec = true
+			i += 1
+			var closed = false
+			for i < n {
+				let ch = b[i]
+				if ch == b'\\' && i + 1 < n {
+					i += 2
+				} else if ch == b'\'' {
+					if i + 1 < n && b[i + 1] == b'\'' {
+						i += 2
+					} else {
+						i += 1
+						closed = true
+						break
+					}
+				} else {
+					i += 1
+				}
+			}
+			if !closed {
+				return .Err(NewError(.SqlSyntax, "migrate: unterminated single-quoted string"))
+			}
+			continue
+		}
+		// 4) Double-quoted identifier
+		if c == b'"' {
+			hasExec = true
+			i += 1
+			var closed = false
+			for i < n {
+				if b[i] == b'"' {
+					if i + 1 < n && b[i + 1] == b'"' {
+						i += 2
+					} else {
+						i += 1
+						closed = true
+						break
+					}
+				} else {
+					i += 1
+				}
+			}
+			if !closed {
+				return .Err(NewError(.SqlSyntax, "migrate: unterminated double-quoted identifier"))
+			}
+			continue
+		}
+		// 5) MySQL backtick identifier
+		if c == b'`' {
+			hasExec = true
+			i += 1
+			var closed = false
+			for i < n {
+				if b[i] == b'`' {
+					if i + 1 < n && b[i + 1] == b'`' {
+						i += 2
+					} else {
+						i += 1
+						closed = true
+						break
+					}
+				} else {
+					i += 1
+				}
+			}
+			if !closed {
+				return .Err(NewError(.SqlSyntax, "migrate: unterminated backtick identifier"))
+			}
+			continue
+		}
+		// 6) PostgreSQL dollar-quoted string (`$$...$$` or `$tag$...$tag$`)
+		if c == b'$' {
+			hasExec = true
+			let tagEnd = ParseDollarTagEnd(b, n, i)
+			if tagEnd > i {
+				let tagStart = i
+				let tagLen = tagEnd - tagStart
+				i = tagEnd
+				var closed = false
+				for i < n {
+					if b[i] == b'$' && MatchesSliceAt(b, n, i, tagStart, tagLen) {
+						i += tagLen
+						closed = true
+						break
+					}
+					i += 1
+				}
+				if !closed {
+					return .Err(NewError(.SqlSyntax, "migrate: unterminated PostgreSQL dollar-quoted string"))
+				}
+				continue
+			}
+			i += 1
+			continue
+		}
+		// 7) Top-level statement terminator `;`
+		if c == b';' {
+			if hasExec {
+				if out.Len() >= limits.maxStatementsPerFile {
+					return .Err(NewError(.LimitExceeded, "migrate: statement count exceeds maxStatementsPerFile"))
+				}
+				out.Push(TrimAsciiString(sql, b, stmtStart, i))
+				hasExec = false
+			}
+			i += 1
+			stmtStart = i
+			continue
+		}
+		i += 1
+	}
+
+	if inBlockMode {
+		return .Err(NewError(.SqlSyntax, "migrate: missing StatementEnd directive"))
+	}
+	if hasExec {
+		if out.Len() >= limits.maxStatementsPerFile {
+			return .Err(NewError(.LimitExceeded, "migrate: statement count exceeds maxStatementsPerFile"))
+		}
+		out.Push(TrimAsciiString(sql, b, stmtStart, n))
+	}
+	.Ok(out)
+}

@@ -53,10 +53,13 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
+
+      - name: Run tests (opt speed)
+        run: lin test --no-cache --opt speed -v .
 
       - name: Run tests with race detector
         if: runner.os == 'Linux'
@@ -151,12 +154,12 @@ jobs:
           python3 - <<'PY'
           import pathlib, sys
           ALLOWLIST = {
-              "src/loader.lin": 914,
               "src/migrate_test.lin": 680,
-              "src/runner.lin": 1185,
           }
           bad = []
           for p in sorted(pathlib.Path(".").rglob("*.lin")):
+              if not p.is_file():
+                  continue
               parts = p.relative_to(".").parts
               if ".lin" in parts or ".git" in parts:
                   continue
